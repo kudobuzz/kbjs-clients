@@ -35,10 +35,11 @@ export const POST = createLogRoute({
 The route:
 
 - takes at most 50 entries and 64 KB a request, and cuts long fields down
-- allows 120 entries a minute per client IP and 3000 per server instance (`perClientPerMinute`, `totalPerMinute`)
-- replaces secrets with `[REDACTED]`: the values of keys such as `token`, `authorization`, `access_token`, `password`, `secret`, `refresh_token`, `id_token` and `hmac` at any depth, and of query parameters with those names in URLs
+- allows 120 entries a minute per client IP and 3000 per server instance (`perClientPerMinute`, `totalPerMinute`). The client IP is the X-Forwarded-For entry added by the load balancer, not the first one, which the browser can set. `trustedProxies` (default 1, for Google's load balancer) is how many proxies append to the header after it
+- logs page URLs, request paths and referrers without their query or hash, which can hold tokens under any name, e.g. `/external-auth?t=<access token>`
+- replaces secrets with `[REDACTED]`, at any depth: the values of keys such as `token`, `authorization`, `access_token`, `password`, `secret`, `refresh_token`, `id_token` and `hmac` in any case or spelling (`accessToken`, `Access-Token`), of any key ending in `token`, `secret`, `password` or `apiKey`, and of query parameters with those names in other URLs
 - writes errors in Error Reporting's format: severity `ERROR`, `stack_trace`, and a `serviceContext` with the app as service and the release as version
-- rewrites browser stack traces with the source maps in `sourceMapDir`
+- rewrites browser stack traces with the source maps in `sourceMapDir`, reading at most 30 maps a minute and looking up at most 30 frames a stack
 
 ### 2. Server errors
 
@@ -92,8 +93,10 @@ logger.error('Checkout failed', { error, plan })
 logger.setContext({ businessId, storeDomain })
 ```
 
-Every entry carries the app, release, business ID, store domain and page URL.
-Entries are sent in batches every 5 seconds (errors within 1 second), and with
+Every entry carries the app, release, business ID, store domain and page URL
+(without its query). `data` over 8 KB is replaced by its keys. Entries are
+sent in batches of up to 20 entries and 60 KB every 5 seconds (errors within
+1 second), and with
 `sendBeacon` when the page is hidden or closed. An entry the same as one sent
 in the last minute is dropped, and the next one sent says how many were
 dropped (`repeats`).

@@ -1,6 +1,7 @@
 import { DEFAULT_LEVEL, envLevel, isEnabled, isLevel, Level } from '../levels'
 import { LogContext, SerializedError, WireEntry } from '../types'
 import { createRateLimiter } from './rate-limit'
+import { redact, stripQuery } from './redact'
 import { createStackRewriter } from './stack'
 import { formatLine, stdoutWriter, Writer } from './write'
 
@@ -16,6 +17,13 @@ export interface LogRouteOptions {
    * path.join(process.cwd(), '.next'). Without it stacks are not rewritten
    */
   sourceMapDir?: string
+  /**
+   * How many proxies append to X-Forwarded-For after the client's address.
+   * The client IP is read that many entries from the end, since anything
+   * before it is whatever the browser sent. Default: 1, for Google's load
+   * balancer, which appends the client's address and then its own
+   */
+  trustedProxies?: number
   /** Most entries one client IP may send a minute. Default: 120 */
   perClientPerMinute?: number
   /** Most entries this server instance takes a minute. Default: 3000 */
@@ -53,13 +61,15 @@ function readError(value: unknown): SerializedError | undefined {
 
 function readData(value: unknown): Record<string, unknown> | undefined {
   if (!isObject(value)) return undefined
+  // Before truncating: the preview is a string, which redact can't look into
+  const redacted = redact(value)
   let json: string
   try {
-    json = JSON.stringify(value)
+    json = JSON.stringify(redacted)
   } catch {
     return undefined
   }
-  return json.length > MAX_DATA_BYTES ? { truncated: true, preview: json.slice(0, MAX_DATA_BYTES) } : value
+  return json.length > MAX_DATA_BYTES ? { truncated: true, preview: json.slice(0, MAX_DATA_BYTES) } : redacted
 }
 
 /** The entry if it is valid, with oversized fields cut down; otherwise undefined */
@@ -73,7 +83,7 @@ export function readEntry(value: unknown): WireEntry | undefined {
     const raw = value.context
     CONTEXT_KEYS.forEach((key) => {
       const field = str(raw[key], key === 'url' ? MAX_MESSAGE : MAX_FIELD)
-      if (field) context[key] = field
+      if (field) context[key] = key === 'url' ? stripQuery(field) : field
     })
   }
   const time = str(value.time, 40)
@@ -91,9 +101,12 @@ export function readEntry(value: unknown): WireEntry | undefined {
   return entry
 }
 
-function clientIp(request: Request): string {
+function clientIp(request: Request, trustedProxies: number): string {
   const forwarded = request.headers.get('x-forwarded-for')
-  if (forwarded) return forwarded.split(',')[0].trim()
+  if (forwarded) {
+    const hops = forwarded.split(',').map((hop) => hop.trim()).filter(Boolean)
+    if (hops.length > 0) return hops[Math.max(0, hops.length - 1 - trustedProxies)]
+  }
   return request.headers.get('x-real-ip') || 'unknown'
 }
 
@@ -122,6 +135,7 @@ export function createLogRoute(options: LogRouteOptions): (request: Request) => 
     perKey: options.perClientPerMinute ?? 120,
     total: options.totalPerMinute ?? 3000
   })
+  const trustedProxies = options.trustedProxies ?? 1
   const stacks = createStackRewriter(options.sourceMapDir)
 
   return async function POST(request: Request): Promise<Response> {
@@ -144,13 +158,14 @@ export function createLogRoute(options: LogRouteOptions): (request: Request) => 
       .filter((entry): entry is WireEntry => entry !== undefined && isEnabled(entry.level, minimum))
     if (entries.length === 0) return empty(204)
 
-    const allowed = limiter.take(clientIp(request), entries.length)
+    const allowed = limiter.take(clientIp(request, trustedProxies), entries.length)
     if (allowed === 0) return empty(429)
 
     const userAgent = str(request.headers.get('user-agent'), MAX_FIELD)
-    entries.slice(0, allowed).forEach((entry) => {
+    for (const entry of entries.slice(0, allowed)) {
       const { context, error } = entry
       try {
+        const stack = error && error.stack ? await stacks.rewrite(`${error.name}: ${error.message}`, error.stack) : undefined
         write(
           formatLine({
             level: entry.level,
@@ -167,13 +182,13 @@ export function createLogRoute(options: LogRouteOptions): (request: Request) => 
               repeats: entry.repeats
             },
             error,
-            stack: error && error.stack ? stacks.rewrite(`${error.name}: ${error.message}`, error.stack) : undefined,
+            stack,
             httpRequest: { url: context.url, userAgent },
             user: context.businessId
           })
         )
       } catch {}
-    })
+    }
     return empty(allowed < entries.length ? 429 : 204)
   }
 }

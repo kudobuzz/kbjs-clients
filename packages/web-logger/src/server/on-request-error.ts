@@ -1,5 +1,6 @@
 import { serializeError } from '../serialize-error'
 import { REQUEST_ID_HEADER } from '../request-id'
+import { stripQuery } from './redact'
 import { formatLine, stdoutWriter, Writer } from './write'
 
 export interface OnRequestErrorOptions {
@@ -50,8 +51,8 @@ export function createOnRequestError(options: OnRequestErrorOptions) {
       write(
         formatLine({
           level: 'error',
-          // Without the query, which can hold tokens and would split one route's errors
-          message: `${request.method} ${request.path.split('?')[0]} failed: ${serialized.message}`,
+          // URLs without their query, which can hold tokens and would split one route's errors
+          message: `${request.method} ${stripQuery(request.path)} failed: ${serialized.message}`,
           app: options.app,
           release: options.release,
           source: 'server',
@@ -68,9 +69,9 @@ export function createOnRequestError(options: OnRequestErrorOptions) {
           error: serialized,
           httpRequest: {
             method: request.method,
-            url: request.path,
+            url: stripQuery(request.path),
             userAgent: header(request.headers, 'user-agent'),
-            referrer: header(request.headers, 'referer')
+            referrer: stripQuery(header(request.headers, 'referer') || '') || undefined
           }
         })
       )

@@ -126,6 +126,23 @@ describe('createLogRoute', () => {
     expect(lines).toHaveLength(50)
   })
 
+  it('rate-limits by the IP the load balancer added, not one the client sent', async () => {
+    const { route, lines } = setup({ perClientPerMinute: 2 })
+    // Google's load balancer appends "<client>, <load balancer>" to whatever the browser sent
+    for (const spoofed of ['9.9.9.1', '9.9.9.2', '9.9.9.3']) {
+      await route(post({ entries: [entry()] }, { 'x-forwarded-for': `${spoofed}, 1.2.3.4, 130.211.0.1` }))
+    }
+    expect(lines).toHaveLength(2)
+    expect((await route(post({ entries: [entry()] }, { 'x-forwarded-for': '9.9.9.4, 5.6.7.8, 130.211.0.1' }))).status).toBe(204)
+  })
+
+  it('reads the client IP with no proxies when told so', async () => {
+    const { route, lines } = setup({ perClientPerMinute: 1, trustedProxies: 0 })
+    await route(post({ entries: [entry()] }, { 'x-forwarded-for': '9.9.9.1, 1.2.3.4' }))
+    await route(post({ entries: [entry()] }, { 'x-forwarded-for': '9.9.9.2, 1.2.3.4' }))
+    expect(lines).toHaveLength(1)
+  })
+
   it('rate-limits per client IP', async () => {
     const { route, lines } = setup({ perClientPerMinute: 3 })
     expect((await route(post({ entries: [entry(), entry()] }))).status).toBe(204)
@@ -142,20 +159,50 @@ describe('createLogRoute', () => {
       post({
         entries: [
           entry({
-            context: { url: 'https://admin.shopify.com/app?shop=s.myshopify.com&id_token=eyJ.secret&hmac=abc' },
-            data: { password: 'p', nested: { access_token: 'a', Authorization: 'Bearer x', ok: 1 }, list: [{ token: 't' }] }
+            context: { url: 'https://dashboard.kudobuzz.com/external-auth?t=tok123&bid=b1' },
+            data: {
+              password: 'p',
+              nested: { access_token: 'a', Authorization: 'Bearer x', ok: 1 },
+              list: [{ token: 't' }],
+              accessToken: 'c1',
+              apiKey: 'c2',
+              idToken: 'c3',
+              'Refresh-Token': 'c4',
+              csrfToken: 'c5',
+              link: 'https://x.com/cb?access_token=c6&page=1'
+            }
           })
         ]
       })
     )
     const line = JSON.stringify(lines[0])
-    expect(line).not.toMatch(/eyJ\.secret|"p"|Bearer x|"a"|"t"|hmac=abc/)
-    expect(lines[0].url).toBe('https://admin.shopify.com/app?shop=s.myshopify.com&id_token=[REDACTED]&hmac=[REDACTED]')
+    expect(line).not.toMatch(/tok123|"p"|Bearer x|"a"|"t"|c[1-6]/)
+    expect(lines[0].url).toBe('https://dashboard.kudobuzz.com/external-auth')
+    expect(lines[0].request.url).toBe('https://dashboard.kudobuzz.com/external-auth')
     expect(lines[0].data).toEqual({
       password: '[REDACTED]',
       nested: { access_token: '[REDACTED]', Authorization: '[REDACTED]', ok: 1 },
-      list: [{ token: '[REDACTED]' }]
+      list: [{ token: '[REDACTED]' }],
+      accessToken: '[REDACTED]',
+      apiKey: '[REDACTED]',
+      idToken: '[REDACTED]',
+      'Refresh-Token': '[REDACTED]',
+      csrfToken: '[REDACTED]',
+      link: 'https://x.com/cb?access_token=[REDACTED]&page=1'
     })
+  })
+
+  it('redacts data before truncating it', async () => {
+    const { route, lines } = setup()
+    await route(post({ entries: [entry({ data: { accessToken: 'secret-in-big-data', rows: 'r'.repeat(10000) } })] }))
+    expect(lines[0].data.truncated).toBe(true)
+    expect(JSON.stringify(lines[0])).not.toContain('secret-in-big-data')
+  })
+
+  it('keeps the query out of error context too', async () => {
+    const { route, lines } = setup()
+    await route(post({ entries: [entry({ level: 'error', context: { url: '/external-auth?t=tok123' }, error: { name: 'Error', message: 'x' } })] }))
+    expect(JSON.stringify(lines[0])).not.toContain('tok123')
   })
 
   describe('with source maps', () => {
@@ -202,11 +249,38 @@ describe('createLogRoute', () => {
       )
     })
 
-    it('never reads outside the build directory', () => {
+    it('never reads outside the build directory', async () => {
       fs.writeFileSync(path.join(os.tmpdir(), 'outside.js.map'), '{}')
       const rewriter = createStackRewriter(distDir)
       const stack = 'Error: x\n    at https://a.com/_next/../../outside.js:1:1\n    at https://a.com/_next/%2e%2e/%2e%2e/outside.js:1:1'
-      expect(rewriter.rewrite('Error: x', stack)).toBe(stack)
+      expect(await rewriter.rewrite('Error: x', stack)).toBe(stack)
+    })
+
+    const frameIn = (file: string) => `    at https://a.com/_next/static/chunks/${file}:1:100`
+    const mapped = '    at src/app/page.tsx:12:5'
+
+    it('looks up at most maxFrames frames a stack', async () => {
+      const rewriter = createStackRewriter(distDir, { maxFrames: 2 })
+      const stack = ['Error: x', ...Array.from({ length: 4 }, () => frameIn('app/page-abc.js'))].join('\n')
+      const lines = (await rewriter.rewrite('Error: x', stack)).split('\n')
+      expect(lines.slice(1, 3).every((line) => line.includes('src/app/page.tsx:12:5'))).toBe(true)
+      expect(lines.slice(3)).toEqual([frameIn('app/page-abc.js'), frameIn('app/page-abc.js')])
+    })
+
+    it('reads at most loadsPerMinute maps, and misses do not push loaded maps out', async () => {
+      let time = 0
+      const rewriter = createStackRewriter(distDir, { maxMaps: 1, loadsPerMinute: 3, now: () => time })
+      const one = (file: string) => rewriter.rewrite('Error: x', `Error: x\n${frameIn(file)}`)
+      expect(await one('app/page-abc.js')).toBe(`Error: x\n${mapped}`)
+      // Misses: two loads, then cached as missing without another load
+      await one('nope-1.js')
+      await one('nope-2.js')
+      await one('nope-1.js')
+      expect(await one('app/page-abc.js')).toBe(`Error: x\n${mapped}`)
+      // The budget is spent, so a map not loaded yet is skipped until the next minute
+      await one('nope-3.js')
+      time = 60000
+      expect(await one('app/page-abc.js')).toBe(`Error: x\n${mapped}`)
     })
   })
 })
@@ -259,7 +333,7 @@ describe('createOnRequestError', () => {
     const error = Object.assign(new Error('render failed'), { digest: '123' })
     onRequestError(
       error,
-      { path: '/reviews?id_token=jwt', method: 'GET', headers: { 'kbx-request-id': 'req-1', 'user-agent': 'Chrome', cookie: 'session=1' } },
+      { path: '/reviews?id_token=jwt&t=tok', method: 'GET', headers: { 'kbx-request-id': 'req-1', 'user-agent': 'Chrome', cookie: 'session=1', referer: 'https://x.com/a?session=s1' } },
       { routerKind: 'App Router', routePath: '/reviews', routeType: 'render', renderSource: 'react-server-components' }
     )
     expect(lines[0]).toMatchObject({
@@ -269,11 +343,11 @@ describe('createOnRequestError', () => {
       requestId: 'req-1',
       next: { routePath: '/reviews', routeType: 'render' },
       serviceContext: { service: 'shopify-dashboard', version: 'r2' },
-      context: { httpRequest: { method: 'GET', url: '/reviews?id_token=[REDACTED]', userAgent: 'Chrome' } },
+      context: { httpRequest: { method: 'GET', url: '/reviews', userAgent: 'Chrome', referrer: 'https://x.com/a' } },
       error: { digest: '123' }
     })
     expect(lines[0].stack_trace).toContain('render failed')
-    expect(JSON.stringify(lines[0])).not.toContain('session=1')
+    expect(JSON.stringify(lines[0])).not.toMatch(/session=|jwt|tok/)
   })
 
   it('never throws', () => {

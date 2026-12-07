@@ -29,7 +29,21 @@ export interface StackRewriter {
    * The stack in Chrome's format, which Error Reporting reads, with each
    * frame in a Next.js bundle pointed at the source it came from
    */
-  rewrite(header: string, stack: string): string
+  rewrite(header: string, stack: string): Promise<string>
+}
+
+export interface StackRewriterOptions {
+  /** Most source maps kept parsed in memory. Default: 50 */
+  maxMaps?: number
+  /** Most frames of one stack looked up; the rest are kept as they are. Default: 30 */
+  maxFrames?: number
+  /**
+   * Most maps read from disk a minute. Past it, frames whose map isn't
+   * already loaded are kept as they are, so stacks naming many different
+   * files can't keep the server parsing maps. Default: 30
+   */
+  loadsPerMinute?: number
+  now?: () => number
 }
 
 /**
@@ -38,52 +52,87 @@ export interface StackRewriter {
  * <distDir>/static/chunks/a.js.map. Frames without a map are kept as they are.
  * @param distDir the build directory, e.g. /app/.next
  */
-export function createStackRewriter(distDir: string | undefined, maxMaps = 50): StackRewriter {
-  const consumers = new Map<string, Consumer | null>()
+export function createStackRewriter(distDir: string | undefined, options: StackRewriterOptions = {}): StackRewriter {
+  const maxMaps = options.maxMaps ?? 50
+  const maxFrames = options.maxFrames ?? 30
+  const loadsPerMinute = options.loadsPerMinute ?? 30
+  const now = options.now || Date.now
 
-  const consumerFor = (file: string): Consumer | null => {
+  // Loaded maps, least recently used first. Loads in progress and misses
+  // are kept apart, so they can't push loaded maps out
+  const consumers = new Map<string, Consumer>()
+  const loading = new Map<string, Promise<Consumer | null>>()
+  const missing = new Set<string>()
+  let windowStart = now()
+  let loads = 0
+
+  const mapFileFor = (file: string): string | null => {
     if (!distDir) return null
     let pathname: string
     try {
-      pathname = new URL(file, 'http://localhost').pathname
+      pathname = decodeURIComponent(new URL(file, 'http://localhost').pathname)
     } catch {
       return null
     }
     const marker = pathname.indexOf('/_next/')
     if (marker < 0 || !pathname.endsWith('.js')) return null
-    const relative = decodeURIComponent(pathname.slice(marker + '/_next/'.length))
 
     // Loaded on first use, so importing this module needs neither, e.g. in the edge runtime
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
     const path = require('path') as typeof import('path')
     const root = path.resolve(distDir)
-    const mapFile = path.resolve(root, `${relative}.map`)
-    if (!mapFile.startsWith(root + path.sep)) return null
+    const mapFile = path.resolve(root, `${pathname.slice(marker + '/_next/'.length)}.map`)
+    return mapFile.startsWith(root + path.sep) ? mapFile : null
+  }
 
-    if (consumers.has(mapFile)) {
-      const cached = consumers.get(mapFile) as Consumer | null
-      // Most recently used last, so the oldest is evicted first
-      consumers.delete(mapFile)
-      consumers.set(mapFile, cached)
-      return cached
-    }
-
-    let consumer: Consumer | null = null
+  const load = async (mapFile: string): Promise<Consumer | null> => {
     try {
       const fs = require('fs') as typeof import('fs')
       const { SourceMapConsumer } = require('source-map-js') as typeof import('source-map-js')
-      consumer = new SourceMapConsumer(JSON.parse(fs.readFileSync(mapFile, 'utf8')))
+      return new SourceMapConsumer(JSON.parse(await fs.promises.readFile(mapFile, 'utf8')))
     } catch {
-      consumer = null
+      return null
     }
-    if (consumers.size >= maxMaps) consumers.delete(consumers.keys().next().value as string)
-    consumers.set(mapFile, consumer)
-    return consumer
+  }
+
+  const consumerFor = (file: string): Promise<Consumer | null> | null => {
+    const mapFile = mapFileFor(file)
+    if (!mapFile || missing.has(mapFile)) return null
+
+    const cached = consumers.get(mapFile)
+    if (cached) {
+      consumers.delete(mapFile)
+      consumers.set(mapFile, cached)
+      return Promise.resolve(cached)
+    }
+    const inProgress = loading.get(mapFile)
+    if (inProgress) return inProgress
+
+    const time = now()
+    if (time - windowStart >= 60000) {
+      windowStart = time
+      loads = 0
+    }
+    if (loads >= loadsPerMinute) return null
+    loads++
+
+    const loaded = load(mapFile).then((consumer) => {
+      loading.delete(mapFile)
+      if (consumer) {
+        if (consumers.size >= maxMaps) consumers.delete(consumers.keys().next().value as string)
+        consumers.set(mapFile, consumer)
+      } else {
+        if (missing.size >= 1000) missing.clear()
+        missing.add(mapFile)
+      }
+      return consumer
+    })
+    loading.set(mapFile, loaded)
+    return loaded
   }
 
   // The original position of a frame, with the identifier at it
-  const mapFrame = (frame: Frame): { frame: Frame; name?: string } => {
-    const consumer = consumerFor(frame.file)
+  const mapFrame = async (frame: Frame): Promise<{ frame: Frame; name?: string }> => {
+    const consumer = await consumerFor(frame.file)
     if (!consumer) return { frame }
     const original = consumer.originalPositionFor({ line: frame.line, column: frame.column - 1 })
     if (!original.source || original.line == null) return { frame }
@@ -94,11 +143,15 @@ export function createStackRewriter(distDir: string | undefined, maxMaps = 50): 
   }
 
   return {
-    rewrite(header, stack) {
+    async rewrite(header, stack) {
       const lines = stack.split('\n')
       const frames = lines.map(parseFrame).filter((frame): frame is Frame => frame !== undefined)
       if (frames.length === 0) return stack
-      const mapped = frames.map(mapFrame)
+      const mapped: Array<{ frame: Frame; name?: string }> = []
+      // One at a time, so a stack's frames in the same file load its map once
+      for (const [index, frame] of frames.entries()) {
+        mapped.push(index < maxFrames ? await mapFrame(frame) : { frame })
+      }
       // A map names the identifier at a position, not the function it is in.
       // Each frame but the last is called from the next one, whose position
       // is the call, so the name there is this frame's function

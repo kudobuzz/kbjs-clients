@@ -20,7 +20,26 @@ export const REDACTED = '[REDACTED]'
 
 const MAX_DEPTH = 8
 
-const isRedactedKey = (key: string) => REDACTED_KEYS.includes(key.toLowerCase())
+// accessToken, access_token and Access-Token all become accesstoken
+const normalize = (key: string) => key.replace(/[_\-\s]/g, '').toLowerCase()
+
+const NORMALIZED_KEYS = REDACTED_KEYS.map(normalize)
+
+// Any key ending in one of these, e.g. csrfToken or clientSecret
+const SENSITIVE_SUFFIXES = ['token', 'secret', 'password', 'apikey']
+
+export function isRedactedKey(key: string): boolean {
+  const normalized = normalize(key)
+  return NORMALIZED_KEYS.includes(normalized) || SENSITIVE_SUFFIXES.some((suffix) => normalized.endsWith(suffix))
+}
+
+/**
+ * The URL without its query and hash, which can hold tokens under any name:
+ * the dashboard's /external-auth?t=<access token>, Shopify's session, and so on
+ */
+export function stripQuery(url: string): string {
+  return url.split(/[?#]/)[0]
+}
 
 /** The URL with the values of its sensitive query parameters replaced */
 export function redactUrl(url: string): string {
@@ -47,6 +66,8 @@ const looksLikeUrl = (value: string) => /^(https?:\/\/|\/)[^\s]*\?/i.test(value)
 /**
  * A copy of the value with sensitive keys' values replaced, at any depth,
  * and sensitive query parameters replaced in any string that is a URL.
+ * Fields known to hold URLs, such as the page URL, are logged without their
+ * query instead, using stripQuery.
  */
 export function redact<T>(value: T, depth = 0): T {
   if (typeof value === 'string') return (looksLikeUrl(value) ? redactUrl(value) : value) as unknown as T

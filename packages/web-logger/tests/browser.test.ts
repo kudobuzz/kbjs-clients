@@ -17,7 +17,7 @@ function setupBrowser() {
   const doc = { visibilityState: 'visible', addEventListener: add(documentListeners), removeEventListener: remove(documentListeners) }
   Object.assign(globalThis, {
     window: {
-      location: { href: 'https://app.kudobuzz.com/reviews?id_token=abc' },
+      location: { href: 'https://dashboard.kudobuzz.com/external-auth?t=access-token&bid=b1#x' },
       addEventListener: add(windowListeners),
       removeEventListener: remove(windowListeners)
     },
@@ -67,8 +67,33 @@ describe('createLogger', () => {
       level: 'info',
       message: 'one',
       data: { tab: 'widgets' },
-      context: { app: 'mini', release: 'abc123', businessId: 'b1', url: 'https://app.kudobuzz.com/reviews?id_token=abc' }
+      context: { app: 'mini', release: 'abc123', businessId: 'b1', url: 'https://dashboard.kudobuzz.com/external-auth' }
     })
+  })
+
+  it('never sends the URL query, which can hold tokens', () => {
+    const logger = createLogger({ app: 'mini' })
+    logger.info('x')
+    logger.flush()
+    expect(JSON.stringify(browser.sent())).not.toContain('access-token')
+  })
+
+  it('replaces data over 8 KB with its keys', () => {
+    const logger = createLogger({ app: 'mini' })
+    logger.info('big', { rows: 'r'.repeat(9000), page: 2 })
+    logger.flush()
+    expect(browser.sent()[0].data).toEqual({ truncated: true, keys: ['rows', 'page'] })
+  })
+
+  it('keeps each batch under 60 KB', () => {
+    const logger = createLogger({ app: 'mini', dedupeWindow: 0 })
+    const stack = `Error: x\n${'    at f (https://a.com/_next/static/chunks/1.js:1:1)\n'.repeat(300)}`.slice(0, 16000)
+    for (let i = 0; i < 8; i++) logger.error(`error ${i}`, { error: Object.assign(new Error(`e${i}`), { stack }) })
+    logger.flush()
+    const bodies = browser.fetchMock.mock.calls.map((call) => call[1].body as string)
+    expect(bodies.length).toBeGreaterThan(1)
+    bodies.forEach((body) => expect(Buffer.byteLength(body)).toBeLessThanOrEqual(64 * 1024))
+    expect(browser.sent()).toHaveLength(8)
   })
 
   it('drops entries below the level', () => {

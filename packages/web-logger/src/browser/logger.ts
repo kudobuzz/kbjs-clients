@@ -48,6 +48,9 @@ export interface Logger {
 
 const MAX_MESSAGE = 2000
 const MAX_STACK = 16000
+const MAX_DATA_BYTES = 8000
+// sendBeacon, fetch with keepalive and the /api/log route each take 64 KB at most
+const MAX_BATCH_BYTES = 60000
 
 // Noise every app sees, from the browser rather than from the app
 const DEFAULT_IGNORE: RegExp[] = [/ResizeObserver loop/]
@@ -55,6 +58,39 @@ const DEFAULT_IGNORE: RegExp[] = [/ResizeObserver loop/]
 const isBrowser = () => typeof window !== 'undefined' && typeof document !== 'undefined'
 
 const truncate = (value: string, max: number) => (value.length > max ? `${value.slice(0, max)}…` : value)
+
+const byteLength = (value: string) =>
+  typeof TextEncoder === 'undefined' ? value.length * 3 : new TextEncoder().encode(value).length
+
+// The data, or a marker when it is too big or can't be sent as JSON
+function limitData(data: Record<string, unknown>): Record<string, unknown> {
+  let json: string
+  try {
+    json = JSON.stringify(data)
+  } catch {
+    return { unserializable: true }
+  }
+  return byteLength(json) > MAX_DATA_BYTES ? { truncated: true, keys: Object.keys(data).slice(0, 50) } : data
+}
+
+/** Splits entries into batches of at most maxCount entries and MAX_BATCH_BYTES */
+function toBatches(entries: WireEntry[], maxCount: number): WireEntry[][] {
+  const batches: WireEntry[][] = []
+  let batch: WireEntry[] = []
+  let bytes = 0
+  entries.forEach((entry) => {
+    const size = byteLength(JSON.stringify(entry)) + 1
+    if (batch.length > 0 && (batch.length >= maxCount || bytes + size > MAX_BATCH_BYTES)) {
+      batches.push(batch)
+      batch = []
+      bytes = 0
+    }
+    batch.push(entry)
+    bytes += size
+  })
+  if (batch.length > 0) batches.push(batch)
+  return batches
+}
 
 /**
  * A logger for the browser. Entries go in batches to the app's /api/log
@@ -98,7 +134,9 @@ export function createLogger(options: LoggerOptions): Logger {
     if (timer !== undefined) clearTimeout(timer)
     timer = undefined
     timerDue = Infinity
-    while (queue.length > 0) send(queue.splice(0, maxBatch), closing)
+    const entries = queue
+    queue = []
+    toBatches(entries, maxBatch).forEach((batch) => send(batch, closing))
   }
 
   const onPageHide = () => flushQueue(true)
@@ -160,9 +198,10 @@ export function createLogger(options: LoggerOptions): Logger {
       level,
       message: truncate(message, MAX_MESSAGE),
       time: new Date().toISOString(),
-      context: { ...context, url: window.location ? window.location.href : undefined }
+      // Without the query and hash, which can hold tokens, e.g. /external-auth?t=<access token>
+      context: { ...context, url: window.location ? window.location.href.split(/[?#]/)[0] : undefined }
     }
-    if (rest) entry.data = rest
+    if (rest) entry.data = limitData(rest)
     if (entryError !== undefined) {
       const error = serializeError(entryError)
       error.message = truncate(error.message, MAX_MESSAGE)
