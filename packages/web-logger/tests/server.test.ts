@@ -1,0 +1,283 @@
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
+import { SourceMapGenerator } from 'source-map-js'
+import {
+  createLogRoute,
+  createOnRequestError,
+  createServerLogger,
+  createStackRewriter,
+  redact,
+  redactUrl
+} from '../src/server'
+import { createRateLimiter } from '../src/server/rate-limit'
+
+const post = (body: unknown, headers: Record<string, string> = {}) =>
+  new Request('https://app.kudobuzz.com/api/log', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-forwarded-for': '1.2.3.4, 10.0.0.1', ...headers },
+    body: typeof body === 'string' ? body : JSON.stringify(body)
+  })
+
+const entry = (overrides: Record<string, unknown> = {}) => ({
+  level: 'info',
+  message: 'hello',
+  time: '2026-12-07T10:00:00.000Z',
+  context: { app: 'spoofed', release: 'r-browser', businessId: 'b1', storeDomain: 'shop.myshopify.com', url: 'https://app.kudobuzz.com/reviews' },
+  ...overrides
+})
+
+function setup(options: Partial<Parameters<typeof createLogRoute>[0]> = {}) {
+  const lines: any[] = []
+  const route = createLogRoute({ app: 'dashboard-mini', release: 'r-server', write: (line) => lines.push(JSON.parse(line)), ...options })
+  return { route, lines }
+}
+
+describe('createLogRoute', () => {
+  it('writes each entry as a Cloud Logging line', async () => {
+    const { route, lines } = setup()
+    const response = await route(post({ entries: [entry({ data: { tab: 'widgets' } }), entry({ level: 'warn', message: 'careful', repeats: 3 })] }))
+    expect(response.status).toBe(204)
+    expect(lines).toHaveLength(2)
+    expect(lines[0]).toEqual({
+      severity: 'INFO',
+      level: 'info',
+      message: 'hello',
+      time: '2026-12-07T10:00:00.000Z',
+      app: 'dashboard-mini',
+      release: 'r-browser',
+      source: 'browser',
+      businessId: 'b1',
+      storeDomain: 'shop.myshopify.com',
+      url: 'https://app.kudobuzz.com/reviews',
+      data: { tab: 'widgets' },
+      request: { url: 'https://app.kudobuzz.com/reviews' }
+    })
+    expect(lines[1]).toMatchObject({ severity: 'WARNING', message: 'careful', repeats: 3 })
+  })
+
+  it('writes errors in Error Reporting format', async () => {
+    const { route, lines } = setup()
+    const stack = 'TypeError: x is undefined\n    at render (https://cdn.kudobuzz.com/_next/static/chunks/app.js:1:10)'
+    await route(post({ entries: [entry({ level: 'error', message: 'Page crashed', error: { name: 'TypeError', message: 'x is undefined', stack, digest: 'd1' } })] }, { 'user-agent': 'Chrome' }))
+    expect(lines[0]).toMatchObject({
+      severity: 'ERROR',
+      message: 'Page crashed',
+      stack_trace: stack,
+      serviceContext: { service: 'dashboard-mini', version: 'r-browser' },
+      context: { httpRequest: { url: 'https://app.kudobuzz.com/reviews', userAgent: 'Chrome' }, user: 'b1' },
+      error: { name: 'TypeError', message: 'x is undefined', digest: 'd1' }
+    })
+    expect(lines[0]).not.toHaveProperty('@type')
+  })
+
+  it('marks an error without a stack as a ReportedErrorEvent', async () => {
+    const { route, lines } = setup()
+    await route(post({ entries: [entry({ level: 'error', message: 'Unhandled rejection: nope', error: { name: 'Error', message: 'nope' } })] }))
+    expect(lines[0]).toMatchObject({
+      '@type': 'type.googleapis.com/google.devtools.clouderrorreporting.v1beta1.ReportedErrorEvent',
+      message: 'Unhandled rejection: nope\nError: nope',
+      context: { reportLocation: { filePath: 'https://app.kudobuzz.com/reviews', lineNumber: 0, functionName: 'Error' } }
+    })
+    expect(lines[0]).not.toHaveProperty('stack_trace')
+  })
+
+  it('uses the server release when the entry has none', async () => {
+    const { route, lines } = setup()
+    await route(post({ entries: [entry({ context: {} })] }))
+    expect(lines[0].release).toBe('r-server')
+  })
+
+  it('drops entries below the level and invalid ones', async () => {
+    const { route, lines } = setup({ level: 'info' })
+    await route(post({ entries: [entry({ level: 'debug' }), entry({ level: 'loud' }), entry({ message: 42 }), null, 'x', entry({ message: 'kept' })] }))
+    expect(lines.map((line) => line.message)).toEqual(['kept'])
+  })
+
+  it('takes debug when the level allows it', async () => {
+    const { route, lines } = setup({ level: 'debug' })
+    await route(post({ entries: [entry({ level: 'debug' })] }))
+    expect(lines[0].severity).toBe('DEBUG')
+  })
+
+  it('rejects bodies that are not a batch', async () => {
+    const { route, lines } = setup()
+    expect((await route(post('not json'))).status).toBe(400)
+    expect((await route(post({ entry: [] }))).status).toBe(400)
+    expect(lines).toHaveLength(0)
+  })
+
+  it('rejects bodies over maxBodyBytes', async () => {
+    const { route, lines } = setup({ maxBodyBytes: 100 })
+    expect((await route(post({ entries: [entry({ message: 'x'.repeat(200) })] }))).status).toBe(413)
+    expect(lines).toHaveLength(0)
+  })
+
+  it('cuts down oversized fields', async () => {
+    const { route, lines } = setup()
+    await route(post({ entries: [entry({ message: 'm'.repeat(5000), data: { big: 'd'.repeat(10000) } })] }))
+    expect(lines[0].message.length).toBe(2001)
+    expect(lines[0].data).toMatchObject({ truncated: true })
+  })
+
+  it('takes at most 50 entries a request', async () => {
+    const { route, lines } = setup()
+    await route(post({ entries: Array.from({ length: 60 }, (_, i) => entry({ message: `m${i}` })) }))
+    expect(lines).toHaveLength(50)
+  })
+
+  it('rate-limits per client IP', async () => {
+    const { route, lines } = setup({ perClientPerMinute: 3 })
+    expect((await route(post({ entries: [entry(), entry()] }))).status).toBe(204)
+    expect((await route(post({ entries: [entry(), entry()] }))).status).toBe(429)
+    expect(lines).toHaveLength(3)
+    expect((await route(post({ entries: [entry()] }))).status).toBe(429)
+    expect((await route(post({ entries: [entry()] }, { 'x-forwarded-for': '5.6.7.8' }))).status).toBe(204)
+    expect(lines).toHaveLength(4)
+  })
+
+  it('strips secrets', async () => {
+    const { route, lines } = setup()
+    await route(
+      post({
+        entries: [
+          entry({
+            context: { url: 'https://admin.shopify.com/app?shop=s.myshopify.com&id_token=eyJ.secret&hmac=abc' },
+            data: { password: 'p', nested: { access_token: 'a', Authorization: 'Bearer x', ok: 1 }, list: [{ token: 't' }] }
+          })
+        ]
+      })
+    )
+    const line = JSON.stringify(lines[0])
+    expect(line).not.toMatch(/eyJ\.secret|"p"|Bearer x|"a"|"t"|hmac=abc/)
+    expect(lines[0].url).toBe('https://admin.shopify.com/app?shop=s.myshopify.com&id_token=[REDACTED]&hmac=[REDACTED]')
+    expect(lines[0].data).toEqual({
+      password: '[REDACTED]',
+      nested: { access_token: '[REDACTED]', Authorization: '[REDACTED]', ok: 1 },
+      list: [{ token: '[REDACTED]' }]
+    })
+  })
+
+  describe('with source maps', () => {
+    let distDir: string
+
+    beforeAll(() => {
+      distDir = fs.mkdtempSync(path.join(os.tmpdir(), 'web-logger-'))
+      fs.mkdirSync(path.join(distDir, 'static/chunks/app'), { recursive: true })
+      const map = new SourceMapGenerator({ file: 'page-abc.js' })
+      map.addMapping({ generated: { line: 1, column: 99 }, original: { line: 12, column: 4 }, source: 'webpack://_N_E/./src/app/page.tsx', name: 'helper' })
+      map.addMapping({ generated: { line: 1, column: 199 }, original: { line: 3, column: 0 }, source: 'webpack://_N_E/./src/lib/x.ts', name: 'formatRating' })
+      fs.writeFileSync(path.join(distDir, 'static/chunks/app/page-abc.js.map'), map.toString())
+    })
+
+    afterAll(() => fs.rmSync(distDir, { recursive: true, force: true }))
+
+    it('rewrites Chrome and Firefox stacks to the source, keeping frames it has no map for', async () => {
+      const { route, lines } = setup({ sourceMapDir: distDir })
+      const chrome = [
+        'TypeError: x is undefined',
+        '    at a (https://dash-assets.kudobuzz.com/_next/static/chunks/app/page-abc.js:1:100)',
+        '    at https://dash-assets.kudobuzz.com/_next/static/chunks/app/page-abc.js:1:200',
+        '    at https://dash-assets.kudobuzz.com/_next/static/chunks/other.js:5:6'
+      ].join('\n')
+      const firefox = 'a@https://app.kudobuzz.com/_next/static/chunks/app/page-abc.js:1:100\n@https://app.kudobuzz.com/_next/static/chunks/missing.js:1:1'
+      await route(
+        post({
+          entries: [
+            entry({ level: 'error', error: { name: 'TypeError', message: 'x is undefined', stack: chrome } }),
+            entry({ level: 'error', error: { name: 'TypeError', message: 'y is undefined', stack: firefox } })
+          ]
+        })
+      )
+      expect(lines[0].stack_trace).toBe(
+        [
+          'TypeError: x is undefined',
+          '    at formatRating (src/app/page.tsx:12:5)',
+          '    at src/lib/x.ts:3:1',
+          '    at https://dash-assets.kudobuzz.com/_next/static/chunks/other.js:5:6'
+        ].join('\n')
+      )
+      expect(lines[1].stack_trace).toBe(
+        ['TypeError: y is undefined', '    at a (src/app/page.tsx:12:5)', '    at https://app.kudobuzz.com/_next/static/chunks/missing.js:1:1'].join('\n')
+      )
+    })
+
+    it('never reads outside the build directory', () => {
+      fs.writeFileSync(path.join(os.tmpdir(), 'outside.js.map'), '{}')
+      const rewriter = createStackRewriter(distDir)
+      const stack = 'Error: x\n    at https://a.com/_next/../../outside.js:1:1\n    at https://a.com/_next/%2e%2e/%2e%2e/outside.js:1:1'
+      expect(rewriter.rewrite('Error: x', stack)).toBe(stack)
+    })
+  })
+})
+
+describe('redact', () => {
+  it('leaves the original untouched', () => {
+    const original = { token: 't', nested: { ok: true } }
+    expect(redact(original)).toEqual({ token: '[REDACTED]', nested: { ok: true } })
+    expect(original.token).toBe('t')
+  })
+
+  it('redacts query parameters in URL strings, keeping the hash', () => {
+    expect(redactUrl('/a?token=1&page=2#top')).toBe('/a?token=[REDACTED]&page=2#top')
+    expect(redact({ link: 'https://x.com/?access_token=abc' })).toEqual({ link: 'https://x.com/?access_token=[REDACTED]' })
+    expect(redact('not a url ?token=1')).toBe('not a url ?token=1')
+  })
+})
+
+describe('createRateLimiter', () => {
+  it('grants part of a request and resets each window', () => {
+    let time = 0
+    const limiter = createRateLimiter({ perKey: 5, total: 8, windowMs: 1000, now: () => time })
+    expect(limiter.take('a', 4)).toBe(4)
+    expect(limiter.take('a', 4)).toBe(1)
+    expect(limiter.take('b', 5)).toBe(3)
+    expect(limiter.take('c', 1)).toBe(0)
+    time = 1000
+    expect(limiter.take('a', 4)).toBe(4)
+  })
+})
+
+describe('createServerLogger', () => {
+  it('writes lines at or above the level, errors in Error Reporting format', () => {
+    const lines: any[] = []
+    const logger = createServerLogger({ app: 'dashboard', release: 'r1', level: 'info', write: (line) => lines.push(JSON.parse(line)) })
+    logger.debug('hidden')
+    logger.info('saved', { widgetId: 'w1', secret: 's' })
+    logger.error(new Error('failed'))
+    expect(lines).toHaveLength(2)
+    expect(lines[0]).toMatchObject({ severity: 'INFO', message: 'saved', source: 'server', data: { widgetId: 'w1', secret: '[REDACTED]' } })
+    expect(lines[1]).toMatchObject({ severity: 'ERROR', message: 'failed', serviceContext: { service: 'dashboard', version: 'r1' } })
+    expect(lines[1].stack_trace).toMatch(/^Error: failed\n\s+at /)
+  })
+})
+
+describe('createOnRequestError', () => {
+  it('reports the error with the request and route', () => {
+    const lines: any[] = []
+    const onRequestError = createOnRequestError({ app: 'shopify-dashboard', release: 'r2', write: (line) => lines.push(JSON.parse(line)) })
+    const error = Object.assign(new Error('render failed'), { digest: '123' })
+    onRequestError(
+      error,
+      { path: '/reviews?id_token=jwt', method: 'GET', headers: { 'kbx-request-id': 'req-1', 'user-agent': 'Chrome', cookie: 'session=1' } },
+      { routerKind: 'App Router', routePath: '/reviews', routeType: 'render', renderSource: 'react-server-components' }
+    )
+    expect(lines[0]).toMatchObject({
+      severity: 'ERROR',
+      message: 'GET /reviews failed: render failed',
+      source: 'server',
+      requestId: 'req-1',
+      next: { routePath: '/reviews', routeType: 'render' },
+      serviceContext: { service: 'shopify-dashboard', version: 'r2' },
+      context: { httpRequest: { method: 'GET', url: '/reviews?id_token=[REDACTED]', userAgent: 'Chrome' } },
+      error: { digest: '123' }
+    })
+    expect(lines[0].stack_trace).toContain('render failed')
+    expect(JSON.stringify(lines[0])).not.toContain('session=1')
+  })
+
+  it('never throws', () => {
+    const onRequestError = createOnRequestError({ app: 'a', write: () => { throw new Error('stdout closed') } })
+    expect(() => onRequestError(new Error('x'), { path: '/', method: 'GET', headers: {} })).not.toThrow()
+  })
+})

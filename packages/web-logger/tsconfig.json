@@ -1,0 +1,17 @@
+{
+    "extends": "../../tsconfig.json",
+    "compilerOptions": {
+      "outDir": "./lib",
+      "target": "es2017",
+      "lib": [
+        "es2019",
+        "dom"
+      ],
+      "strict": true,
+      "emitDecoratorMetadata": false,
+      "experimentalDecorators": false
+    },
+    "include": [
+      "src"
+    ]
+   }

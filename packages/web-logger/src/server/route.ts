@@ -1,0 +1,179 @@
+import { DEFAULT_LEVEL, envLevel, isEnabled, isLevel, Level } from '../levels'
+import { LogContext, SerializedError, WireEntry } from '../types'
+import { createRateLimiter } from './rate-limit'
+import { createStackRewriter } from './stack'
+import { formatLine, stdoutWriter, Writer } from './write'
+
+export interface LogRouteOptions {
+  /** The app's name, e.g. dashboard-mini. It is the service in Error Reporting */
+  app: string
+  /** The server's build, used when an entry has none */
+  release?: string
+  /** Entries below this level are dropped. Default: NEXT_PUBLIC_LOG_LEVEL, else info */
+  level?: Level
+  /**
+   * The Next.js build directory holding the browser source maps, e.g.
+   * path.join(process.cwd(), '.next'). Without it stacks are not rewritten
+   */
+  sourceMapDir?: string
+  /** Most entries one client IP may send a minute. Default: 120 */
+  perClientPerMinute?: number
+  /** Most entries this server instance takes a minute. Default: 3000 */
+  totalPerMinute?: number
+  /** Largest request body, in bytes. Default: 65536 */
+  maxBodyBytes?: number
+  /** Where lines go. Default: stdout, which GKE ships to Cloud Logging */
+  write?: Writer
+}
+
+const MAX_ENTRIES = 50
+const MAX_MESSAGE = 2000
+const MAX_STACK = 16000
+const MAX_FIELD = 500
+const MAX_DATA_BYTES = 8000
+const CONTEXT_KEYS: Array<keyof LogContext> = ['release', 'businessId', 'storeDomain', 'url']
+
+const str = (value: unknown, max: number): string | undefined =>
+  typeof value === 'string' && value.length > 0 ? (value.length > max ? `${value.slice(0, max)}…` : value) : undefined
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value)
+
+function readError(value: unknown): SerializedError | undefined {
+  if (!isObject(value)) return undefined
+  const message = str(value.message, MAX_MESSAGE)
+  if (message === undefined) return undefined
+  const error: SerializedError = { name: str(value.name, MAX_FIELD) || 'Error', message }
+  const stack = str(value.stack, MAX_STACK)
+  if (stack) error.stack = stack
+  const digest = str(value.digest, MAX_FIELD)
+  if (digest) error.digest = digest
+  return error
+}
+
+function readData(value: unknown): Record<string, unknown> | undefined {
+  if (!isObject(value)) return undefined
+  let json: string
+  try {
+    json = JSON.stringify(value)
+  } catch {
+    return undefined
+  }
+  return json.length > MAX_DATA_BYTES ? { truncated: true, preview: json.slice(0, MAX_DATA_BYTES) } : value
+}
+
+/** The entry if it is valid, with oversized fields cut down; otherwise undefined */
+export function readEntry(value: unknown): WireEntry | undefined {
+  if (!isObject(value) || !isLevel(value.level)) return undefined
+  const message = str(value.message, MAX_MESSAGE)
+  if (message === undefined) return undefined
+
+  const context: LogContext = {}
+  if (isObject(value.context)) {
+    const raw = value.context
+    CONTEXT_KEYS.forEach((key) => {
+      const field = str(raw[key], key === 'url' ? MAX_MESSAGE : MAX_FIELD)
+      if (field) context[key] = field
+    })
+  }
+  const time = str(value.time, 40)
+  const entry: WireEntry = {
+    level: value.level,
+    message,
+    time: time && !Number.isNaN(Date.parse(time)) ? time : new Date().toISOString(),
+    context
+  }
+  const data = readData(value.data)
+  if (data) entry.data = data
+  const error = readError(value.error)
+  if (error) entry.error = error
+  if (typeof value.repeats === 'number' && value.repeats > 0) entry.repeats = Math.floor(value.repeats)
+  return entry
+}
+
+function clientIp(request: Request): string {
+  const forwarded = request.headers.get('x-forwarded-for')
+  if (forwarded) return forwarded.split(',')[0].trim()
+  return request.headers.get('x-real-ip') || 'unknown'
+}
+
+const empty = (status: number) => new Response(null, { status })
+
+/**
+ * The handler for the app's /api/log route, which takes the browser
+ * logger's entries and writes them to stdout for Cloud Logging. Entries are
+ * validated, rate-limited per client IP and redacted; errors' stacks are
+ * rewritten from the source maps in sourceMapDir.
+ * @example
+ * // app/api/log/route.ts
+ * import path from 'node:path'
+ * import { createLogRoute } from '@kudobuzz/web-logger/server'
+ * export const POST = createLogRoute({
+ *   app: 'dashboard-mini',
+ *   release: process.env.COMMIT_SHA,
+ *   sourceMapDir: path.join(process.cwd(), '.next')
+ * })
+ */
+export function createLogRoute(options: LogRouteOptions): (request: Request) => Promise<Response> {
+  const minimum = options.level || envLevel() || DEFAULT_LEVEL
+  const maxBodyBytes = options.maxBodyBytes ?? 65536
+  const write = options.write || stdoutWriter
+  const limiter = createRateLimiter({
+    perKey: options.perClientPerMinute ?? 120,
+    total: options.totalPerMinute ?? 3000
+  })
+  const stacks = createStackRewriter(options.sourceMapDir)
+
+  return async function POST(request: Request): Promise<Response> {
+    const declaredLength = Number(request.headers.get('content-length'))
+    if (declaredLength > maxBodyBytes) return empty(413)
+
+    let body: unknown
+    try {
+      const text = await request.text()
+      if (text.length > maxBodyBytes) return empty(413)
+      body = JSON.parse(text)
+    } catch {
+      return empty(400)
+    }
+    if (!isObject(body) || !Array.isArray(body.entries)) return empty(400)
+
+    const entries = body.entries
+      .slice(0, MAX_ENTRIES)
+      .map(readEntry)
+      .filter((entry): entry is WireEntry => entry !== undefined && isEnabled(entry.level, minimum))
+    if (entries.length === 0) return empty(204)
+
+    const allowed = limiter.take(clientIp(request), entries.length)
+    if (allowed === 0) return empty(429)
+
+    const userAgent = str(request.headers.get('user-agent'), MAX_FIELD)
+    entries.slice(0, allowed).forEach((entry) => {
+      const { context, error } = entry
+      try {
+        write(
+          formatLine({
+            level: entry.level,
+            message: entry.message,
+            time: entry.time,
+            app: options.app,
+            release: context.release || options.release,
+            source: 'browser',
+            fields: {
+              businessId: context.businessId,
+              storeDomain: context.storeDomain,
+              url: context.url,
+              data: entry.data,
+              repeats: entry.repeats
+            },
+            error,
+            stack: error && error.stack ? stacks.rewrite(`${error.name}: ${error.message}`, error.stack) : undefined,
+            httpRequest: { url: context.url, userAgent },
+            user: context.businessId
+          })
+        )
+      } catch {}
+    })
+    return empty(allowed < entries.length ? 429 : 204)
+  }
+}

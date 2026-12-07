@@ -1,0 +1,62 @@
+{
+  "name": "@kudobuzz/web-logger",
+  "version": "0.0.7",
+  "description": "Logging and error reporting to Google Cloud for the Kudobuzz Next.js dashboards",
+  "keywords": [
+    "Kudobuzz",
+    "logging",
+    "nextjs"
+  ],
+  "homepage": "https://github.com/kudobuzz/kbjs-clients/tree/main/packages/web-logger#readme",
+  "license": "MIT",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./server": {
+      "types": "./lib/server/index.d.ts",
+      "default": "./lib/server/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "typesVersions": {
+    "*": {
+      "server": [
+        "lib/server/index.d.ts"
+      ]
+    }
+  },
+  "sideEffects": false,
+  "directories": {
+    "lib": "lib",
+    "test": "tests"
+  },
+  "files": [
+    "lib"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kudobuzz/kbjs-clients.git"
+  },
+  "scripts": {
+    "tsc": "tsc",
+    "test": "jest",
+    "test:watch": "jest --watch",
+    "prepublishOnly": "npm run tsc"
+  },
+  "bugs": {
+    "url": "https://github.com/kudobuzz/kbjs-clients/issues"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "source-map-js": "^1.2.1"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
