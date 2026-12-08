@@ -1,0 +1,7 @@
+.next
+sourcemaps
+next-env.d.ts
+package-lock.json
+
+# The repo ignores lib/ (build output); here it is source
+!lib
