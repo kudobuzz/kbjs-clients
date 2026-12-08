@@ -41,36 +41,29 @@ export function stripQuery(url: string): string {
   return url.split(/[?#]/)[0]
 }
 
-/** The URL with the values of its sensitive query parameters replaced */
-export function redactUrl(url: string): string {
-  const queryStart = url.indexOf('?')
-  if (queryStart < 0) return url
-  const hashStart = url.indexOf('#', queryStart)
-  const query = url.slice(queryStart + 1, hashStart < 0 ? undefined : hashStart)
-  const redacted = query
-    .split('&')
-    .map((pair) => {
-      const name = pair.split('=')[0]
-      let decoded = name
-      try {
-        decoded = decodeURIComponent(name)
-      } catch {}
-      return isRedactedKey(decoded) ? `${name}=${REDACTED}` : pair
-    })
-    .join('&')
-  return url.slice(0, queryStart + 1) + redacted + (hashStart < 0 ? '' : url.slice(hashStart))
-}
+// A URL, absolute or a path, followed by its query or hash. A path must start
+// the string or follow a space, quote, bracket or =, so "and/or?" in prose is
+// left alone
+const URL_WITH_QUERY = /(https?:\/\/[^\s?#"'<>()]+|(?:^|(?<=[\s"'(=]))\/[^\s?#"'<>()]*)[?#][^\s"'<>()]*/gi
 
-const looksLikeUrl = (value: string) => /^(https?:\/\/|\/)[^\s]*\?/i.test(value)
+/**
+ * The text with the query and hash removed from every URL in it, e.g.
+ * "fetch https://a.com/x?access_token=1 failed" → "fetch https://a.com/x failed"
+ */
+export function stripUrls(text: string): string {
+  // A stack frame's :line:column follows the query, e.g. chunk.js?dpl=abc:1:2
+  return text.replace(URL_WITH_QUERY, (match, url: string) => {
+    const position = match.match(/(?::\d+){1,2}$/)
+    return url + (position ? position[0] : '')
+  })
+}
 
 /**
  * A copy of the value with sensitive keys' values replaced, at any depth,
- * and sensitive query parameters replaced in any string that is a URL.
- * Fields known to hold URLs, such as the page URL, are logged without their
- * query instead, using stripQuery.
+ * and the query and hash removed from URLs in any string
  */
 export function redact<T>(value: T, depth = 0): T {
-  if (typeof value === 'string') return (looksLikeUrl(value) ? redactUrl(value) : value) as unknown as T
+  if (typeof value === 'string') return stripUrls(value) as unknown as T
   if (value === null || typeof value !== 'object') return value
   if (depth >= MAX_DEPTH) return '[Truncated]' as unknown as T
   if (Array.isArray(value)) return value.map((item) => redact(item, depth + 1)) as unknown as T

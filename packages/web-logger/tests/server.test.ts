@@ -8,7 +8,7 @@ import {
   createServerLogger,
   createStackRewriter,
   redact,
-  redactUrl
+  stripUrls
 } from '../src/server'
 import { createRateLimiter } from '../src/server/rate-limit'
 
@@ -136,6 +136,13 @@ describe('createLogRoute', () => {
     expect((await route(post({ entries: [entry()] }, { 'x-forwarded-for': '9.9.9.4, 5.6.7.8, 130.211.0.1' }))).status).toBe(204)
   })
 
+  it('shares one allowance among requests with too few hops to trust', async () => {
+    const { route, lines } = setup({ perClientPerMinute: 1 })
+    await route(post({ entries: [entry()] }, { 'x-forwarded-for': '9.9.9.1' }))
+    await route(post({ entries: [entry()] }, { 'x-forwarded-for': '9.9.9.2' }))
+    expect(lines).toHaveLength(1)
+  })
+
   it('reads the client IP with no proxies when told so', async () => {
     const { route, lines } = setup({ perClientPerMinute: 1, trustedProxies: 0 })
     await route(post({ entries: [entry()] }, { 'x-forwarded-for': '9.9.9.1, 1.2.3.4' }))
@@ -149,7 +156,7 @@ describe('createLogRoute', () => {
     expect((await route(post({ entries: [entry(), entry()] }))).status).toBe(429)
     expect(lines).toHaveLength(3)
     expect((await route(post({ entries: [entry()] }))).status).toBe(429)
-    expect((await route(post({ entries: [entry()] }, { 'x-forwarded-for': '5.6.7.8' }))).status).toBe(204)
+    expect((await route(post({ entries: [entry()] }, { 'x-forwarded-for': '5.6.7.8, 130.211.0.1' }))).status).toBe(204)
     expect(lines).toHaveLength(4)
   })
 
@@ -188,8 +195,59 @@ describe('createLogRoute', () => {
       idToken: '[REDACTED]',
       'Refresh-Token': '[REDACTED]',
       csrfToken: '[REDACTED]',
-      link: 'https://x.com/cb?access_token=[REDACTED]&page=1'
+      link: 'https://x.com/cb'
     })
+  })
+
+  it('strips URLs in messages and error messages', async () => {
+    const { route, lines } = setup()
+    await route(post({ entries: [entry({ level: 'error', message: 'Load https://a.com/x?access_token=m1 failed', error: { name: 'Error', message: 'GET /api?token=m2 500' } })] }))
+    expect(JSON.stringify(lines[0])).not.toMatch(/m1|m2/)
+  })
+
+  it('reports error entries without an error object to Error Reporting', async () => {
+    const { route, lines } = setup()
+    await route(post({ entries: [entry({ level: 'error', message: 'Unmapped API error: POST /reviews 500' })] }))
+    expect(lines[0]).toMatchObject({
+      '@type': 'type.googleapis.com/google.devtools.clouderrorreporting.v1beta1.ReportedErrorEvent',
+      message: 'Unmapped API error: POST /reviews 500',
+      serviceContext: { service: 'dashboard-mini', version: 'r-browser' },
+      context: { reportLocation: { filePath: 'https://app.kudobuzz.com/reviews', lineNumber: 0, functionName: 'log' } }
+    })
+  })
+
+  it("replaces a time more than a day off the server's clock", async () => {
+    const { route, lines } = setup()
+    const recent = new Date(Date.now() - 60000).toISOString()
+    await route(post({ entries: [entry({ time: '1' }), entry({ time: '2099-01-01T00:00:00Z' }), entry({ time: recent })] }))
+    const now = Date.now()
+    expect(Math.abs(Date.parse(lines[0].time) - now)).toBeLessThan(5000)
+    expect(Math.abs(Date.parse(lines[1].time) - now)).toBeLessThan(5000)
+    expect(lines[2].time).toBe(recent)
+  })
+
+  it('stops reading a body without a Content-Length once it passes maxBodyBytes', async () => {
+    const { route, lines } = setup({ maxBodyBytes: 1000 })
+    let pulled = 0
+    const body = new ReadableStream({
+      pull(controller) {
+        pulled++
+        controller.enqueue(new TextEncoder().encode('x'.repeat(500)))
+        if (pulled > 1000) controller.close()
+      }
+    })
+    const request = new Request('https://app.kudobuzz.com/api/log', { method: 'POST', body, duplex: 'half' } as RequestInit)
+    expect(request.headers.get('content-length')).toBeNull()
+    expect((await route(request)).status).toBe(413)
+    expect(pulled).toBeLessThan(10)
+    expect(lines).toHaveLength(0)
+  })
+
+  it('counts the body limit in bytes', async () => {
+    const { route } = setup({ maxBodyBytes: 1000 })
+    // 400 characters, 1200 bytes
+    const request = new Request('https://app.kudobuzz.com/api/log', { method: 'POST', body: JSON.stringify({ entries: [entry({ message: '€'.repeat(400) })] }) })
+    expect((await route(request)).status).toBe(413)
   })
 
   it('redacts data before truncating it', async () => {
@@ -259,6 +317,19 @@ describe('createLogRoute', () => {
     const frameIn = (file: string) => `    at https://a.com/_next/static/chunks/${file}:1:100`
     const mapped = '    at src/app/page.tsx:12:5'
 
+    it('keeps frames it cannot parse', async () => {
+      const rewriter = createStackRewriter(distDir)
+      const stack = ['Error: x', frameIn('app/page-abc.js'), '    at Array.forEach (<anonymous>)', '    at async Promise.all (index 0)'].join('\n')
+      expect(await rewriter.rewrite('Error: x', stack)).toBe(
+        ['Error: x', mapped, '    at Array.forEach (<anonymous>)', '    at async Promise.all (index 0)'].join('\n')
+      )
+    })
+
+    it('keeps frames without a source map directory', async () => {
+      const stack = 'Error: x\n    at new Promise (<anonymous>)\n    at f (https://a.com/1.js:1:2)'
+      expect(await createStackRewriter(undefined).rewrite('Error: x', stack)).toBe(stack)
+    })
+
     it('looks up at most maxFrames frames a stack', async () => {
       const rewriter = createStackRewriter(distDir, { maxFrames: 2 })
       const stack = ['Error: x', ...Array.from({ length: 4 }, () => frameIn('app/page-abc.js'))].join('\n')
@@ -292,10 +363,15 @@ describe('redact', () => {
     expect(original.token).toBe('t')
   })
 
-  it('redacts query parameters in URL strings, keeping the hash', () => {
-    expect(redactUrl('/a?token=1&page=2#top')).toBe('/a?token=[REDACTED]&page=2#top')
-    expect(redact({ link: 'https://x.com/?access_token=abc' })).toEqual({ link: 'https://x.com/?access_token=[REDACTED]' })
-    expect(redact('not a url ?token=1')).toBe('not a url ?token=1')
+  it('removes the query and hash from every URL in a string', () => {
+    expect(redact({ next: '/external-auth?t=abc', cb: 'https://x.com/cb#access_token=abc' })).toEqual({ next: '/external-auth', cb: 'https://x.com/cb' })
+    expect(stripUrls('fetch https://a.com/x?access_token=zz failed')).toBe('fetch https://a.com/x failed')
+    expect(stripUrls('see (/a?b=1) and url=/x?t=1 here')).toBe('see (/a) and url=/x here')
+    expect(stripUrls('and/or? both')).toBe('and/or? both')
+  })
+
+  it("keeps a stack frame's position after a stripped query", () => {
+    expect(stripUrls('    at f (https://a.com/_next/static/chunks/1.js?dpl=dpl_123:1:2)')).toBe('    at f (https://a.com/_next/static/chunks/1.js:1:2)')
   })
 })
 

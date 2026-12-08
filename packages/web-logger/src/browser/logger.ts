@@ -110,7 +110,8 @@ export function createLogger(options: LoggerOptions): Logger {
   let timer: ReturnType<typeof setTimeout> | undefined
   let timerDue = Infinity
   let pageCloseListening = false
-  // key → when it was last sent and how many repeats were dropped since
+  // key → when it was last sent and how many repeats were dropped since,
+  // least recently sent first
   const recent = new Map<string, { sentAt: number; dropped: number }>()
 
   const send = (entries: WireEntry[], closing: boolean) => {
@@ -166,11 +167,13 @@ export function createLogger(options: LoggerOptions): Logger {
       seen.dropped++
       return -1
     }
+    if (seen) recent.delete(key)
     if (recent.size >= 500) {
       recent.forEach((value, oldKey) => {
         if (now - value.sentAt >= dedupeWindow) recent.delete(oldKey)
       })
-      if (recent.size >= 500) recent.clear()
+      // Still full: forget only the least recently sent, so the rest stay deduplicated
+      if (recent.size >= 500) recent.delete(recent.keys().next().value as string)
     }
     recent.set(key, { sentAt: now, dropped: 0 })
     return seen ? seen.dropped : 0

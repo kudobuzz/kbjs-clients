@@ -39,6 +39,8 @@ const MAX_MESSAGE = 2000
 const MAX_STACK = 16000
 const MAX_FIELD = 500
 const MAX_DATA_BYTES = 8000
+// Further from the server's clock than this, an entry's time is replaced
+const MAX_CLOCK_SKEW_MS = 24 * 60 * 60 * 1000
 const CONTEXT_KEYS: Array<keyof LogContext> = ['release', 'businessId', 'storeDomain', 'url']
 
 const str = (value: unknown, max: number): string | undefined =>
@@ -86,11 +88,14 @@ export function readEntry(value: unknown): WireEntry | undefined {
       if (field) context[key] = key === 'url' ? stripQuery(field) : field
     })
   }
+  // Cloud Logging files entries by this time, and a browser's clock can be
+  // wrong; a time like "1" even parses, as 2001
   const time = str(value.time, 40)
+  const parsed = time ? Date.parse(time) : NaN
   const entry: WireEntry = {
     level: value.level,
     message,
-    time: time && !Number.isNaN(Date.parse(time)) ? time : new Date().toISOString(),
+    time: Math.abs(parsed - Date.now()) <= MAX_CLOCK_SKEW_MS ? new Date(parsed).toISOString() : new Date().toISOString(),
     context
   }
   const data = readData(value.data)
@@ -105,12 +110,42 @@ function clientIp(request: Request, trustedProxies: number): string {
   const forwarded = request.headers.get('x-forwarded-for')
   if (forwarded) {
     const hops = forwarded.split(',').map((hop) => hop.trim()).filter(Boolean)
-    if (hops.length > 0) return hops[Math.max(0, hops.length - 1 - trustedProxies)]
+    // With fewer hops than the proxies add, every one may be the browser's
+    // own, so they share one allowance
+    return hops.length > trustedProxies ? hops[hops.length - 1 - trustedProxies] : 'unknown'
   }
   return request.headers.get('x-real-ip') || 'unknown'
 }
 
 const empty = (status: number) => new Response(null, { status })
+
+/**
+ * The body as text, or undefined once it passes maxBytes. It is read in
+ * chunks, so a body without a Content-Length is never held in full.
+ */
+async function readBody(request: Request, maxBytes: number): Promise<string | undefined> {
+  if (!request.body) return ''
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let bytes = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    bytes += value.byteLength
+    if (bytes > maxBytes) {
+      reader.cancel().catch(() => {})
+      return undefined
+    }
+    chunks.push(value)
+  }
+  const body = new Uint8Array(bytes)
+  let offset = 0
+  chunks.forEach((chunk) => {
+    body.set(chunk, offset)
+    offset += chunk.byteLength
+  })
+  return new TextDecoder().decode(body)
+}
 
 /**
  * The handler for the app's /api/log route, which takes the browser
@@ -144,8 +179,8 @@ export function createLogRoute(options: LogRouteOptions): (request: Request) => 
 
     let body: unknown
     try {
-      const text = await request.text()
-      if (text.length > maxBodyBytes) return empty(413)
+      const text = await readBody(request, maxBodyBytes)
+      if (text === undefined) return empty(413)
       body = JSON.parse(text)
     } catch {
       return empty(400)
@@ -162,10 +197,17 @@ export function createLogRoute(options: LogRouteOptions): (request: Request) => 
     if (allowed === 0) return empty(429)
 
     const userAgent = str(request.headers.get('user-agent'), MAX_FIELD)
-    for (const entry of entries.slice(0, allowed)) {
+    const taken = entries.slice(0, allowed)
+    // Together: stacks naming the same map share its load
+    const rewritten = await Promise.all(
+      taken.map(({ error }) =>
+        error && error.stack ? stacks.rewrite(`${error.name}: ${error.message}`, error.stack).catch(() => undefined) : undefined
+      )
+    )
+    taken.forEach((entry, index) => {
       const { context, error } = entry
+      const stack = rewritten[index]
       try {
-        const stack = error && error.stack ? await stacks.rewrite(`${error.name}: ${error.message}`, error.stack) : undefined
         write(
           formatLine({
             level: entry.level,
@@ -188,7 +230,7 @@ export function createLogRoute(options: LogRouteOptions): (request: Request) => 
           })
         )
       } catch {}
-    }
+    })
     return empty(allowed < entries.length ? 429 : 204)
   }
 }

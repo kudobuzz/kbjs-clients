@@ -34,12 +34,13 @@ export const POST = createLogRoute({
 
 The route:
 
-- takes at most 50 entries and 64 KB a request, and cuts long fields down
-- allows 120 entries a minute per client IP and 3000 per server instance (`perClientPerMinute`, `totalPerMinute`). The client IP is the X-Forwarded-For entry added by the load balancer, not the first one, which the browser can set. `trustedProxies` (default 1, for Google's load balancer) is how many proxies append to the header after it
-- logs page URLs, request paths and referrers without their query or hash, which can hold tokens under any name, e.g. `/external-auth?t=<access token>`
-- replaces secrets with `[REDACTED]`, at any depth: the values of keys such as `token`, `authorization`, `access_token`, `password`, `secret`, `refresh_token`, `id_token` and `hmac` in any case or spelling (`accessToken`, `Access-Token`), of any key ending in `token`, `secret`, `password` or `apiKey`, and of query parameters with those names in other URLs
-- writes errors in Error Reporting's format: severity `ERROR`, `stack_trace`, and a `serviceContext` with the app as service and the release as version
-- rewrites browser stack traces with the source maps in `sourceMapDir`, reading at most 30 maps a minute and looking up at most 30 frames a stack
+- takes at most 50 entries and 64 KB a request (it stops reading a larger body), and cuts long fields down
+- uses the server's time for an entry whose time is more than a day off
+- allows 120 entries a minute per client IP and 3000 per server instance (`perClientPerMinute`, `totalPerMinute`). The client IP is the X-Forwarded-For entry added by the load balancer, not the first one, which the browser can set. `trustedProxies` (default 1, for Google's load balancer) is how many proxies append to the header after it. Requests whose header has fewer entries than that share one allowance
+- removes the query and hash from every URL it logs, in any field or message, since they can hold tokens under any name, e.g. `/external-auth?t=<access token>`
+- replaces secrets with `[REDACTED]`, at any depth: the values of keys such as `token`, `authorization`, `access_token`, `password`, `secret`, `refresh_token`, `id_token` and `hmac` in any case or spelling (`accessToken`, `Access-Token`), and of any key ending in `token`, `secret`, `password` or `apiKey`
+- writes every `error` entry in Error Reporting's format, with or without an error attached: severity `ERROR`, `stack_trace`, and a `serviceContext` with the app as service and the release as version
+- rewrites browser stack traces with the source maps in `sourceMapDir`, reading at most 30 maps a minute, keeping at most 20 in memory and looking up at most 30 frames a stack
 
 ### 2. Server errors
 

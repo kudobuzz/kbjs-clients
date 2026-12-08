@@ -27,8 +27,12 @@ const ID_SEGMENT = [
   /^[0-9a-f]{24}$/i, // Mongo ObjectIds
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, // UUIDs
   /^(?=.*\d)[\w-]{16,}$/, // long tokens with digits in them
-  /^[^/]+\.[a-z]{2,}$/i // domains and emails, e.g. a store domain
+  /^[^@/\s]+@[^@/\s]+\.[a-z]{2,}$/i, // emails
+  /^(?:[a-z\d-]+\.)+[a-z]{2,}$/i // domains, e.g. a store domain
 ]
+
+// Endpoint names that look like domains, e.g. /reviews/export.csv
+const FILE_EXTENSION = /\.(?:csv|json|xml|txt|pdf|xlsx?|zip|html?|js|css|png|jpe?g|gif|svg|webp)$/i
 
 /**
  * The path of a URL with its IDs replaced by :id, so one endpoint's errors
@@ -47,6 +51,7 @@ export function normalizeApiPath(url: string): string {
       try {
         decoded = decodeURIComponent(segment)
       } catch {}
+      if (FILE_EXTENSION.test(decoded)) return segment
       return ID_SEGMENT.some((pattern) => pattern.test(decoded)) ? ':id' : segment
     })
     .join('/')

@@ -157,6 +157,17 @@ describe('createLogger', () => {
     expect(browser.sent()[2]).toMatchObject({ message: 'same', repeats: 2 })
   })
 
+  it('keeps deduplicating once it remembers 500 messages', () => {
+    const logger = createLogger({ app: 'mini', maxBatch: 1000, maxQueue: 1000 })
+    for (let i = 0; i < 400; i++) logger.info(`older ${i}`)
+    logger.error('crash loop')
+    // Past 500 keys: only the oldest are forgotten, not all of them
+    for (let i = 0; i < 200; i++) logger.info(`newer ${i}`)
+    logger.error('crash loop')
+    logger.flush()
+    expect(browser.sent().filter((e: any) => e.message === 'crash loop')).toHaveLength(1)
+  })
+
   it('keeps only the newest maxQueue entries', () => {
     const logger = createLogger({ app: 'mini', maxQueue: 2, maxBatch: 100 })
     logger.info('1')

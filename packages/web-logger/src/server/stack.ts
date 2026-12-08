@@ -18,6 +18,15 @@ function parseFrame(line: string): Frame | undefined {
   return { fn: match[1] || undefined, file: match[2], line: Number(match[3]), column: Number(match[4]) }
 }
 
+interface Mapped {
+  frame: Frame
+  name?: string
+}
+
+interface Raw {
+  raw: string
+}
+
 const formatFrame = ({ fn, file, line, column }: Frame) =>
   fn ? `    at ${fn} (${file}:${line}:${column})` : `    at ${file}:${line}:${column}`
 
@@ -33,7 +42,7 @@ export interface StackRewriter {
 }
 
 export interface StackRewriterOptions {
-  /** Most source maps kept parsed in memory. Default: 50 */
+  /** Most source maps kept parsed in memory; Next.js chunk maps can be several MB each. Default: 20 */
   maxMaps?: number
   /** Most frames of one stack looked up; the rest are kept as they are. Default: 30 */
   maxFrames?: number
@@ -53,7 +62,7 @@ export interface StackRewriterOptions {
  * @param distDir the build directory, e.g. /app/.next
  */
 export function createStackRewriter(distDir: string | undefined, options: StackRewriterOptions = {}): StackRewriter {
-  const maxMaps = options.maxMaps ?? 50
+  const maxMaps = options.maxMaps ?? 20
   const maxFrames = options.maxFrames ?? 30
   const loadsPerMinute = options.loadsPerMinute ?? 30
   const now = options.now || Date.now
@@ -131,7 +140,7 @@ export function createStackRewriter(distDir: string | undefined, options: StackR
   }
 
   // The original position of a frame, with the identifier at it
-  const mapFrame = async (frame: Frame): Promise<{ frame: Frame; name?: string }> => {
+  const mapFrame = async (frame: Frame): Promise<Mapped> => {
     const consumer = await consumerFor(frame.file)
     if (!consumer) return { frame }
     const original = consumer.originalPositionFor({ line: frame.line, column: frame.column - 1 })
@@ -145,21 +154,33 @@ export function createStackRewriter(distDir: string | undefined, options: StackR
   return {
     async rewrite(header, stack) {
       const lines = stack.split('\n')
-      const frames = lines.map(parseFrame).filter((frame): frame is Frame => frame !== undefined)
-      if (frames.length === 0) return stack
-      const mapped: Array<{ frame: Frame; name?: string }> = []
-      // One at a time, so a stack's frames in the same file load its map once
-      for (const [index, frame] of frames.entries()) {
-        mapped.push(index < maxFrames ? await mapFrame(frame) : { frame })
-      }
+      // The message comes before the first frame (Firefox and Safari have none)
+      const firstFrame = lines.findIndex((line) => parseFrame(line) !== undefined || /^\s*at /.test(line))
+      if (firstFrame < 0) return stack
+
+      // Frames without a position, e.g. "at Array.forEach (<anonymous>)", are kept as they are
+      let parsedCount = 0
+      // Together, since lookups of the same map share one load
+      const mapped: Array<Raw | Mapped> = await Promise.all(
+        lines
+          .slice(firstFrame)
+          .filter((line) => line.trim() !== '')
+          .map((line): Raw | Promise<Mapped> => {
+            const frame = parseFrame(line)
+            if (!frame) return { raw: line }
+            return parsedCount++ < maxFrames ? mapFrame(frame) : Promise.resolve({ frame })
+          })
+      )
       // A map names the identifier at a position, not the function it is in.
       // Each frame but the last is called from the next one, whose position
       // is the call, so the name there is this frame's function
-      const named = mapped.map(({ frame }, index) => {
+      const output = mapped.map((item, index) => {
+        if ('raw' in item) return /^\s*at /.test(item.raw) ? `    ${item.raw.trim()}` : item.raw
         const callSite = mapped[index + 1]
-        return callSite && callSite.name ? { ...frame, fn: callSite.name } : frame
+        const name = callSite && !('raw' in callSite) ? callSite.name : undefined
+        return formatFrame(name ? { ...item.frame, fn: name } : item.frame)
       })
-      return [header, ...named.map(formatFrame)].join('\n')
+      return [header, ...output].join('\n')
     }
   }
 }

@@ -32,6 +32,10 @@ describe('normalizeApiPath', () => {
     ['/shops/my-store.myshopify.com/settings', '/shops/:id/settings'],
     ['/widgets/3fa85f64-5717-4562-b3fc-2c963f66afa6', '/widgets/:id'],
     ['/v1/reviews', '/v1/reviews'],
+    ['/reviews/export.csv', '/reviews/export.csv'],
+    ['/widgets/settings.json', '/widgets/settings.json'],
+    ['/users/ama@shop.com/invites', '/users/:id/invites'],
+    ['/shops/kudobuzz.com', '/shops/:id'],
     ['reviews/export', '/reviews/export']
   ])('%s → %s', (url, expected) => {
     expect(normalizeApiPath(url)).toBe(expected)

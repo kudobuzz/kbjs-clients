@@ -28,10 +28,11 @@ export interface LineOptions {
 }
 
 /**
- * One Cloud Logging entry, as JSON. Errors are in Error Reporting's format:
- * severity ERROR, the stack in stack_trace and a serviceContext. An error
- * without a stack is marked as a ReportedErrorEvent with a reportLocation,
- * which Error Reporting needs to take it.
+ * One Cloud Logging entry, as JSON. Every error entry is in Error
+ * Reporting's format, whether or not an error is attached: severity ERROR,
+ * the stack in stack_trace and a serviceContext. One without a stack is
+ * marked as a ReportedErrorEvent with a reportLocation, which Error
+ * Reporting needs to take it.
  */
 export function formatLine(options: LineOptions): string {
   const { level, app, release, source, error } = options
@@ -49,23 +50,27 @@ export function formatLine(options: LineOptions): string {
   // differently shaped, field. Errors carry it in context.httpRequest
   if (options.httpRequest) line.request = options.httpRequest
 
-  if (error) {
-    line.error = error
-    if (level === 'error') {
-      line.serviceContext = { service: app, ...(release ? { version: release } : {}) }
-      const stack = options.stack || error.stack
-      const context: Record<string, unknown> = {}
-      if (options.httpRequest) context.httpRequest = options.httpRequest
-      if (options.user) context.user = options.user
-      if (stack && /\n\s*at /.test(stack)) {
-        line.stack_trace = stack
-      } else {
-        line['@type'] = REPORTED_ERROR_EVENT
-        context.reportLocation = { filePath: options.httpRequest?.url || source, lineNumber: 0, functionName: error.name }
-        line.message = `${options.message}\n${error.name}: ${error.message}`
+  if (error) line.error = error
+  if (level === 'error') {
+    line.serviceContext = { service: app, ...(release ? { version: release } : {}) }
+    const stack = options.stack || (error && error.stack)
+    const context: Record<string, unknown> = {}
+    if (options.httpRequest) context.httpRequest = options.httpRequest
+    if (options.user) context.user = options.user
+    if (stack && /\n\s*at /.test(stack)) {
+      line.stack_trace = stack
+    } else {
+      // Error Reporting takes an entry without a stack only when it is
+      // marked as an error event and says where it happened
+      line['@type'] = REPORTED_ERROR_EVENT
+      context.reportLocation = {
+        filePath: (options.httpRequest && options.httpRequest.url) || source,
+        lineNumber: 0,
+        functionName: error ? error.name : 'log'
       }
-      line.context = context
+      if (error) line.message = `${options.message}\n${error.name}: ${error.message}`
     }
+    line.context = context
   }
   return JSON.stringify(redact(line))
 }
