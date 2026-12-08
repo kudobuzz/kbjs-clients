@@ -1,6 +1,6 @@
 {
   "name": "@kudobuzz/web-logger",
-  "version": "0.0.7",
+  "version": "0.0.10",
   "description": "Logging and error reporting to Google Cloud for the Kudobuzz Next.js dashboards",
   "keywords": [
     "Kudobuzz",
