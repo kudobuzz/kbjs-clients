@@ -7,8 +7,10 @@ Collection of Kudobuzz Public Client packages
 
 Kbjs uses [lerna](https://lernajs.io/) to manage packages.
 
+- `nvm use` to switch to Node 22, the version in `.nvmrc`, which CI and the dashboards use.
 - `npm install --global lerna` to install lerna globally.
 - `lerna bootstrap` to resolve packages from npm registry.
+- `npm install`, then `npx lerna exec npm ci` to install each package's own dependencies, as CI does. A package won't build without them, e.g. before `npm publish`.
 
 ## [Documentation](https://docs.kudobuzz.com)
 
