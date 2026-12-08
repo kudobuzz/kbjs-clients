@@ -1,8 +1,21 @@
 import { Level, toSeverity } from '../levels'
-import { SerializedError } from '../types'
+import { isTraceId } from '../request-id'
+import { Breadcrumb, SerializedError } from '../types'
 import { redact } from './redact'
 
 export type Writer = (line: string) => void
+
+/**
+ * The Google Cloud project, which Cloud Logging needs in a trace field:
+ * GOOGLE_CLOUD_PROJECT or GCLOUD_PROJECT
+ */
+export function envProjectId(): string | undefined {
+  try {
+    return process.env.GOOGLE_CLOUD_PROJECT || process.env.GCLOUD_PROJECT || undefined
+  } catch {
+    return undefined
+  }
+}
 
 export const stdoutWriter: Writer = (line) => {
   process.stdout.write(`${line}\n`)
@@ -25,6 +38,11 @@ export interface LineOptions {
   httpRequest?: { method?: string; url?: string; userAgent?: string; referrer?: string }
   /** The user Error Reporting counts the error against, e.g. the business ID */
   user?: string
+  /** A trace ID, 32 hex characters */
+  trace?: string
+  /** The Google Cloud project, needed to link the trace */
+  projectId?: string
+  breadcrumbs?: Breadcrumb[]
 }
 
 /**
@@ -49,6 +67,12 @@ export function formatLine(options: LineOptions): string {
   // Not httpRequest: Cloud Logging reads a top-level httpRequest as its own,
   // differently shaped, field. Errors carry it in context.httpRequest
   if (options.httpRequest) line.request = options.httpRequest
+  if (isTraceId(options.trace)) {
+    line.trace = options.trace
+    // Cloud Logging groups entries with the same trace, e.g. with the load balancer's log of the request
+    if (options.projectId) line['logging.googleapis.com/trace'] = `projects/${options.projectId}/traces/${options.trace}`
+  }
+  if (options.breadcrumbs && options.breadcrumbs.length > 0) line.breadcrumbs = options.breadcrumbs
 
   if (error) line.error = error
   if (level === 'error') {

@@ -41,10 +41,12 @@ export function stripQuery(url: string): string {
   return url.split(/[?#]/)[0]
 }
 
-// A URL, absolute or a path, followed by its query or hash. A path must start
-// the string or follow a space, quote, bracket or =, so "and/or?" in prose is
+// A URL followed by its query or hash: absolute, a host and path without a
+// scheme (api.kudobuzz.com/x), or a path. A host or path must start the
+// string or follow a space, quote, bracket or =, so "and/or?" in prose is
 // left alone
-const URL_WITH_QUERY = /(https?:\/\/[^\s?#"'<>()]+|(?:^|(?<=[\s"'(=]))\/[^\s?#"'<>()]*)[?#][^\s"'<>()]*/gi
+const URL_WITH_QUERY =
+  /(https?:\/\/[^\s?#"'<>()]+|(?:^|(?<=[\s"'(=]))(?:(?:[a-z\d-]+\.)+[a-z]{2,}(?::\d+)?)?\/[^\s?#"'<>()]*)[?#][^\s"'<>()]*/gi
 
 /**
  * The text with the query and hash removed from every URL in it, e.g.

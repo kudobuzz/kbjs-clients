@@ -1,9 +1,10 @@
 import { DEFAULT_LEVEL, envLevel, isEnabled, isLevel, Level } from '../levels'
-import { LogContext, SerializedError, WireEntry } from '../types'
+import { isTraceId } from '../request-id'
+import { Breadcrumb, LogContext, SerializedError, WireEntry } from '../types'
 import { createRateLimiter } from './rate-limit'
 import { redact, stripQuery } from './redact'
 import { createStackRewriter } from './stack'
-import { formatLine, stdoutWriter, Writer } from './write'
+import { envProjectId, formatLine, stdoutWriter, Writer } from './write'
 
 export interface LogRouteOptions {
   /** The app's name, e.g. dashboard-mini. It is the service in Error Reporting */
@@ -30,11 +31,15 @@ export interface LogRouteOptions {
   totalPerMinute?: number
   /** Largest request body, in bytes. Default: 65536 */
   maxBodyBytes?: number
+  /** The Google Cloud project, to link entries to their trace. Default: GOOGLE_CLOUD_PROJECT or GCLOUD_PROJECT */
+  projectId?: string
   /** Where lines go. Default: stdout, which GKE ships to Cloud Logging */
   write?: Writer
 }
 
 const MAX_ENTRIES = 50
+const MAX_BREADCRUMBS = 30
+const MAX_BREADCRUMB_DATA_BYTES = 1000
 const MAX_MESSAGE = 2000
 const MAX_STACK = 16000
 const MAX_FIELD = 500
@@ -59,6 +64,27 @@ function readError(value: unknown): SerializedError | undefined {
   const digest = str(value.digest, MAX_FIELD)
   if (digest) error.digest = digest
   return error
+}
+
+function readBreadcrumbs(value: unknown): Breadcrumb[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const crumbs: Breadcrumb[] = []
+  value.slice(-MAX_BREADCRUMBS).forEach((raw) => {
+    if (!isObject(raw)) return
+    const category = str(raw.category, 40)
+    const message = str(raw.message, 300)
+    if (!category || !message) return
+    const time = str(raw.time, 40)
+    const crumb: Breadcrumb = { time: time && !Number.isNaN(Date.parse(time)) ? time : '', category, message }
+    if (isObject(raw.data)) {
+      const data = redact(raw.data)
+      try {
+        if (JSON.stringify(data).length <= MAX_BREADCRUMB_DATA_BYTES) crumb.data = data
+      } catch {}
+    }
+    crumbs.push(crumb)
+  })
+  return crumbs.length > 0 ? crumbs : undefined
 }
 
 function readData(value: unknown): Record<string, unknown> | undefined {
@@ -103,6 +129,9 @@ export function readEntry(value: unknown): WireEntry | undefined {
   const error = readError(value.error)
   if (error) entry.error = error
   if (typeof value.repeats === 'number' && value.repeats > 0) entry.repeats = Math.floor(value.repeats)
+  if (isTraceId(value.trace)) entry.trace = value.trace
+  const breadcrumbs = readBreadcrumbs(value.breadcrumbs)
+  if (breadcrumbs) entry.breadcrumbs = breadcrumbs
   return entry
 }
 
@@ -171,6 +200,7 @@ export function createLogRoute(options: LogRouteOptions): (request: Request) => 
     total: options.totalPerMinute ?? 3000
   })
   const trustedProxies = options.trustedProxies ?? 1
+  const projectId = options.projectId || envProjectId()
   const stacks = createStackRewriter(options.sourceMapDir)
 
   return async function POST(request: Request): Promise<Response> {
@@ -226,7 +256,10 @@ export function createLogRoute(options: LogRouteOptions): (request: Request) => 
             error,
             stack,
             httpRequest: { url: context.url, userAgent },
-            user: context.businessId
+            user: context.businessId,
+            trace: entry.trace,
+            projectId,
+            breadcrumbs: entry.breadcrumbs
           })
         )
       } catch {}

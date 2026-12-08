@@ -1,7 +1,7 @@
 import { DEFAULT_LEVEL, envLevel, isEnabled, Level } from '../levels'
 import { serializeError } from '../serialize-error'
 import { LogData } from '../types'
-import { formatLine, stdoutWriter, Writer } from './write'
+import { envProjectId, formatLine, stdoutWriter, Writer } from './write'
 
 export interface ServerLoggerOptions {
   /** The app's name, e.g. dashboard-mini. It is the service in Error Reporting */
@@ -10,6 +10,8 @@ export interface ServerLoggerOptions {
   release?: string
   /** Entries below this level are dropped. Default: NEXT_PUBLIC_LOG_LEVEL, else info */
   level?: Level
+  /** The Google Cloud project, to link entries to their trace. Default: GOOGLE_CLOUD_PROJECT or GCLOUD_PROJECT */
+  projectId?: string
   /** Where lines go. Default: stdout, which GKE ships to Cloud Logging */
   write?: Writer
 }
@@ -25,10 +27,11 @@ export interface ServerLogger {
 export function createServerLogger(options: ServerLoggerOptions): ServerLogger {
   const minimum = options.level || envLevel() || DEFAULT_LEVEL
   const write = options.write || stdoutWriter
+  const projectId = options.projectId || envProjectId()
 
   const log = (level: Level, messageOrError: string | Error, data?: LogData) => {
     if (!isEnabled(level, minimum)) return
-    const { error: dataError, ...fields } = data || {}
+    const { error: dataError, traceId, ...fields } = data || {}
     const errorValue = typeof messageOrError === 'string' ? dataError : dataError ?? messageOrError
     const message = typeof messageOrError === 'string' ? messageOrError : String(messageOrError.message || messageOrError)
     try {
@@ -40,7 +43,9 @@ export function createServerLogger(options: ServerLoggerOptions): ServerLogger {
           release: options.release,
           source: 'server',
           fields: Object.keys(fields).length ? { data: fields } : undefined,
-          error: errorValue === undefined ? undefined : serializeError(errorValue)
+          error: errorValue === undefined ? undefined : serializeError(errorValue),
+          trace: traceId,
+          projectId
         })
       )
     } catch {}

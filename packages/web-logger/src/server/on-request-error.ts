@@ -1,13 +1,15 @@
 import { serializeError } from '../serialize-error'
-import { REQUEST_ID_HEADER } from '../request-id'
+import { REQUEST_ID_HEADER, traceIdFrom } from '../request-id'
 import { stripQuery } from './redact'
-import { formatLine, stdoutWriter, Writer } from './write'
+import { envProjectId, formatLine, stdoutWriter, Writer } from './write'
 
 export interface OnRequestErrorOptions {
   /** The app's name, e.g. dashboard-mini. It is the service in Error Reporting */
   app: string
   /** The build, e.g. its commit SHA. It is the version in Error Reporting */
   release?: string
+  /** The Google Cloud project, to link errors to the load balancer's log of the request. Default: GOOGLE_CLOUD_PROJECT or GCLOUD_PROJECT */
+  projectId?: string
   /** Where lines go. Default: stdout, which GKE ships to Cloud Logging */
   write?: Writer
 }
@@ -44,6 +46,7 @@ const header = (headers: NextRequestInfo['headers'], name: string) => {
  */
 export function createOnRequestError(options: OnRequestErrorOptions) {
   const write = options.write || stdoutWriter
+  const projectId = options.projectId || envProjectId()
 
   return function onRequestError(error: unknown, request: NextRequestInfo, context: NextErrorContext = {}): void {
     try {
@@ -67,6 +70,9 @@ export function createOnRequestError(options: OnRequestErrorOptions) {
             }
           },
           error: serialized,
+          // Google's load balancer gives each request a trace, in X-Cloud-Trace-Context
+          trace: request.headers ? traceIdFrom(request.headers) : undefined,
+          projectId,
           httpRequest: {
             method: request.method,
             url: stripQuery(request.path),

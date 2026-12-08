@@ -250,6 +250,41 @@ describe('createLogRoute', () => {
     expect((await route(request)).status).toBe(413)
   })
 
+  it("links an entry to its trace with Cloud Logging's trace field", async () => {
+    const { route, lines } = setup({ projectId: 'kudobuzz-projects' })
+    const trace = '0af7651916cd43dd8448eb211c80319c'
+    await route(post({ entries: [entry({ trace }), entry({ trace: 'not-a-trace' })] }))
+    expect(lines[0]).toMatchObject({ trace, 'logging.googleapis.com/trace': `projects/kudobuzz-projects/traces/${trace}` })
+    expect(lines[1]).not.toHaveProperty('trace')
+    expect(lines[1]).not.toHaveProperty('logging.googleapis.com/trace')
+  })
+
+  it('keeps the trace but not the link without a project', async () => {
+    const { route, lines } = setup()
+    const saved = { a: process.env.GOOGLE_CLOUD_PROJECT, b: process.env.GCLOUD_PROJECT }
+    delete process.env.GOOGLE_CLOUD_PROJECT
+    delete process.env.GCLOUD_PROJECT
+    await route(post({ entries: [entry({ trace: '0af7651916cd43dd8448eb211c80319c' })] }))
+    Object.assign(process.env, Object.fromEntries(Object.entries({ GOOGLE_CLOUD_PROJECT: saved.a, GCLOUD_PROJECT: saved.b }).filter(([, v]) => v !== undefined)))
+    expect(lines[0].trace).toBe('0af7651916cd43dd8448eb211c80319c')
+    expect(lines[0]).not.toHaveProperty('logging.googleapis.com/trace')
+  })
+
+  it('writes valid breadcrumbs, redacted and capped', async () => {
+    const { route, lines } = setup()
+    const crumbs = [
+      ...Array.from({ length: 35 }, (_, i) => ({ time: '2026-12-08T10:00:00Z', category: 'click', message: `button ${i}` })),
+      { time: 'x', category: 'fetch', message: 'GET api.kudobuzz.com/x?access_token=crumb-secret-1 500', data: { durationMs: 12, token: 'crumb-secret-2' } },
+      { category: 42, message: 'dropped' },
+      'dropped'
+    ]
+    await route(post({ entries: [entry({ level: 'error', error: { name: 'Error', message: 'x' }, breadcrumbs: crumbs })] }))
+    const written = lines[0].breadcrumbs
+    expect(written.length).toBeLessThanOrEqual(30)
+    expect(written[written.length - 1]).toEqual({ time: '', category: 'fetch', message: 'GET api.kudobuzz.com/x 500', data: { durationMs: 12, token: '[REDACTED]' } })
+    expect(JSON.stringify(lines[0])).not.toMatch(/crumb-secret|dropped/)
+  })
+
   it('redacts data before truncating it', async () => {
     const { route, lines } = setup()
     await route(post({ entries: [entry({ data: { accessToken: 'secret-in-big-data', rows: 'r'.repeat(10000) } })] }))
@@ -368,6 +403,7 @@ describe('redact', () => {
     expect(stripUrls('fetch https://a.com/x?access_token=zz failed')).toBe('fetch https://a.com/x failed')
     expect(stripUrls('see (/a?b=1) and url=/x?t=1 here')).toBe('see (/a) and url=/x here')
     expect(stripUrls('and/or? both')).toBe('and/or? both')
+    expect(stripUrls('GET api.kudobuzz.com/x?access_token=1 500')).toBe('GET api.kudobuzz.com/x 500')
   })
 
   it("keeps a stack frame's position after a stripped query", () => {
@@ -400,6 +436,14 @@ describe('createServerLogger', () => {
     expect(lines[1]).toMatchObject({ severity: 'ERROR', message: 'failed', serviceContext: { service: 'dashboard', version: 'r1' } })
     expect(lines[1].stack_trace).toMatch(/^Error: failed\n\s+at /)
   })
+
+  it('takes a trace from data', () => {
+    const lines: any[] = []
+    const logger = createServerLogger({ app: 'dashboard', projectId: 'p', write: (line) => lines.push(JSON.parse(line)) })
+    logger.info('called the API', { traceId: '0af7651916cd43dd8448eb211c80319c', status: 200 })
+    expect(lines[0]).toMatchObject({ trace: '0af7651916cd43dd8448eb211c80319c', data: { status: 200 } })
+    expect(lines[0].data).not.toHaveProperty('traceId')
+  })
 })
 
 describe('createOnRequestError', () => {
@@ -424,6 +468,13 @@ describe('createOnRequestError', () => {
     })
     expect(lines[0].stack_trace).toContain('render failed')
     expect(JSON.stringify(lines[0])).not.toMatch(/session=|jwt|tok/)
+  })
+
+  it("links the error to the load balancer's trace of the request", () => {
+    const lines: any[] = []
+    const onRequestError = createOnRequestError({ app: 'a', projectId: 'kudobuzz-projects', write: (line) => lines.push(JSON.parse(line)) })
+    onRequestError(new Error('x'), { path: '/', method: 'GET', headers: { 'x-cloud-trace-context': '0AF7651916CD43DD8448EB211C80319C/123;o=1' } })
+    expect(lines[0]['logging.googleapis.com/trace']).toBe('projects/kudobuzz-projects/traces/0af7651916cd43dd8448eb211c80319c')
   })
 
   it('never throws', () => {

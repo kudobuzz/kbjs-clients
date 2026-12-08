@@ -1,3 +1,5 @@
+import { requestIdFrom, traceIdFrom } from './request-id'
+
 export interface ApiErrorDetails {
   /** HTTP method, e.g. POST */
   method?: string
@@ -9,8 +11,12 @@ export interface ApiErrorDetails {
   message?: string
   /** The API's error code */
   code?: string | number
-  /** The kbx-request-id the request was sent with */
+  /** The kbx-request-id the request was sent with; read from headers when left out */
   requestId?: string
+  /** The trace the request was sent with; read from headers when left out */
+  traceId?: string
+  /** The headers the request was sent with, e.g. from withTrace() */
+  headers?: Headers | Record<string, string>
   /** True when the user cancelled the request, e.g. by leaving the page */
   cancelled?: boolean
   /** Anything else to log with it */
@@ -18,8 +24,8 @@ export interface ApiErrorDetails {
 }
 
 interface WarnAndErrorLogger {
-  warn(message: string, data?: Record<string, unknown>): void
-  error(message: string, data?: Record<string, unknown>): void
+  warn(message: string, data?: Record<string, unknown> & { traceId?: string }): void
+  error(message: string, data?: Record<string, unknown> & { traceId?: string }): void
 }
 
 const ID_SEGMENT = [
@@ -72,7 +78,9 @@ export function logUnmappedApiError(logger: WarnAndErrorLogger, details: ApiErro
   const method = (details.method || 'GET').toUpperCase()
   const path = normalizeApiPath(details.url)
   const message = `Unmapped API error: ${method} ${path} ${status === undefined ? 'no response' : status}`
-  const data: Record<string, unknown> = {
+  const headers = details.headers
+  const traceId = details.traceId || (headers ? traceIdFrom(headers) : undefined)
+  const data: Record<string, unknown> & { traceId?: string } = {
     ...details.data,
     api: {
       method,
@@ -80,9 +88,10 @@ export function logUnmappedApiError(logger: WarnAndErrorLogger, details: ApiErro
       status,
       message: details.message,
       code: details.code,
-      requestId: details.requestId
+      requestId: details.requestId || (headers ? requestIdFrom(headers) : undefined)
     }
   }
+  if (traceId) data.traceId = traceId
   if (status !== undefined && status >= 500) logger.error(message, data)
   else logger.warn(message, data)
   return true

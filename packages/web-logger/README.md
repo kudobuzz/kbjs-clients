@@ -101,6 +101,7 @@ export const logger = createLogger({
 })
 
 logger.installGlobalHandlers()
+logger.installBreadcrumbs()
 ```
 
 ```ts
@@ -116,10 +117,48 @@ logger.setContext({ businessId, storeDomain })
 Every entry carries the app, release, business ID, store domain and page URL
 (without its query). `data` over 8 KB is replaced by its keys. Entries are
 sent in batches of up to 20 entries and 60 KB every 5 seconds (errors within
-1 second), and with
-`sendBeacon` when the page is hidden or closed. An entry the same as one sent
-in the last minute is dropped, and the next one sent says how many were
-dropped (`repeats`).
+1 second), and with `sendBeacon` when the page is hidden or closed. A batch
+that fails to send, from a network error or a 5xx, is tried again after 1, 2
+and 4 seconds (`maxRetries`, default 3); batches still waiting when the page
+closes go with `sendBeacon`. An entry the same as one sent in the last minute
+is dropped, and the next one sent says how many were dropped (`repeats`).
+
+#### Breadcrumbs
+
+`installBreadcrumbs()` records what happened before an error, and the last 20
+records (`maxBreadcrumbs`) are sent with every `error` entry:
+
+- page changes: `navigation: /reviews → /settings`
+- clicks on buttons, links and tabs, by their `aria-label`, `data-testid` or
+  text: `click: button "Save changes"`
+- fetch calls, by method, host, path with IDs as `:id`, status and duration:
+  `fetch: POST api.kudobuzz.com/businesses/:id/profiles 500`
+
+It never records queries, request or response bodies, or what is typed. Pass
+`{ navigation: false }`, `{ clicks: false }` or `{ fetch: false }` to turn
+one off, and add your own with `logger.addBreadcrumb('widgets', 'Design
+saved', { widgetId })`.
+
+#### Web vitals
+
+```tsx
+// app/web-vitals.tsx, rendered once in the root layout
+'use client'
+import { useReportWebVitals } from 'next/web-vitals'
+import { createWebVitalsReporter } from '@kudobuzz/web-logger'
+import { logger } from '@/lib/logger'
+
+const reportWebVital = createWebVitalsReporter(logger)
+
+export function WebVitals() {
+  useReportWebVitals(reportWebVital)
+  return null
+}
+```
+
+Each metric (LCP, INP, CLS, FCP, TTFB) is logged at `info` as
+`Web vital: <name>`, with its value, rating and page. Pass `{ sampleRate: 0.1 }`
+to report one page view in ten.
 
 `installGlobalHandlers()` logs uncaught errors and unhandled promise
 rejections. Pass `ignore: [...]` with strings or regular expressions for
@@ -138,12 +177,12 @@ useEffect(() => {
 `error.digest` is sent with the error, so a server-side render error can be
 matched to its server log.
 
-### 4. Request IDs and API errors
+### 4. Request IDs, traces and API errors
 
 ```ts
-import { logUnmappedApiError, REQUEST_ID_HEADER, withRequestId } from '@kudobuzz/web-logger'
+import { logUnmappedApiError, withTrace } from '@kudobuzz/web-logger'
 
-const headers = withRequestId({ Accept: 'application/json' })
+const headers = withTrace({ Accept: 'application/json' })
 const response = await fetch(url, { method, headers })
 
 if (!response.ok && !mappedMessage) {
@@ -153,13 +192,30 @@ if (!response.ok && !mappedMessage) {
     status: response.status,
     message: apiError.message,
     code: apiError.code,
-    requestId: headers[REQUEST_ID_HEADER]
+    headers
   })
 }
 ```
 
-`withRequestId` adds a `kbx-request-id` header, which the API logs under, so
-searching Cloud Logging for the ID finds both sides of the call.
+`withTrace` adds three headers, keeping any already there:
+
+- `kbx-request-id`, which the API logs under, so searching Cloud Logging for
+  the ID finds both sides of the call
+- `traceparent` (W3C Trace Context) and `X-Cloud-Trace-Context` (Google's), with
+  one new trace ID
+
+An entry with that trace ID (`logUnmappedApiError` reads it from `headers`,
+or pass `traceId: traceIdFrom(headers)` to any log call) gets Cloud Logging's
+`logging.googleapis.com/trace` field. Cloud Logging then shows it together
+with everything else in the trace, such as Google's load balancer log of the
+API request when load balancer logging is on. The route needs the Google Cloud project for that field:
+`projectId`, or `GOOGLE_CLOUD_PROJECT` in the server's environment. Errors
+reported by `onRequestError` get the trace Google's load balancer gave the
+page request.
+
+The API's own logs join the trace once `@kudobuzz/logger` records it; today
+they can be found by `kbx-request-id`. `withRequestId` adds only the request
+ID.
 
 `logUnmappedApiError` is for API errors the dashboard has no message of its
 own for. It logs 5xx as `error` and anything else as `warn`, and skips 401s

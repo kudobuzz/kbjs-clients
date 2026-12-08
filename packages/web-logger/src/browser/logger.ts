@@ -1,6 +1,8 @@
+import { normalizeApiPath } from '../api-error'
 import { DEFAULT_LEVEL, envLevel, isEnabled, Level } from '../levels'
+import { isTraceId } from '../request-id'
 import { serializeError } from '../serialize-error'
-import { LogContext, LogData, WireEntry } from '../types'
+import { Breadcrumb, LogContext, LogData, WireEntry } from '../types'
 
 export interface LoggerOptions {
   /** The app's name, e.g. dashboard-mini */
@@ -23,6 +25,19 @@ export interface LoggerOptions {
   dedupeWindow?: number
   /** Also print entries to the browser console. Default: false */
   console?: boolean
+  /** How many breadcrumbs are kept and sent with an error. Default: 20 */
+  maxBreadcrumbs?: number
+  /** How many times a batch that failed to send is tried again, waiting 1s, 2s, 4s… Default: 3 */
+  maxRetries?: number
+}
+
+export interface BreadcrumbOptions {
+  /** Record page changes. Default: true */
+  navigation?: boolean
+  /** Record clicks on buttons and links, by their label. Default: true */
+  clicks?: boolean
+  /** Record fetch calls: method, host, path with IDs as :id, status and duration. Default: true */
+  fetch?: boolean
 }
 
 export interface GlobalHandlerOptions {
@@ -44,11 +59,21 @@ export interface Logger {
    * @return a function that removes the handlers
    */
   installGlobalHandlers(options?: GlobalHandlerOptions): () => void
+  /** Records something that happened, to be sent with the next error */
+  addBreadcrumb(category: string, message: string, data?: Record<string, unknown>): void
+  /**
+   * Records page changes, clicks and fetch calls as breadcrumbs. Never
+   * records queries, request or response bodies, or what is typed.
+   * @return a function that removes the recording
+   */
+  installBreadcrumbs(options?: BreadcrumbOptions): () => void
 }
 
 const MAX_MESSAGE = 2000
 const MAX_STACK = 16000
 const MAX_DATA_BYTES = 8000
+const MAX_BREADCRUMB_MESSAGE = 200
+const MAX_BREADCRUMB_DATA_BYTES = 500
 // sendBeacon, fetch with keepalive and the /api/log route each take 64 KB at most
 const MAX_BATCH_BYTES = 60000
 
@@ -92,6 +117,90 @@ function toBatches(entries: WireEntry[], maxCount: number): WireEntry[][] {
   return batches
 }
 
+const pathOf = (url: string) => url.split(/[?#]/)[0]
+
+function recordNavigation(logger: Logger): () => void {
+  let current = pathOf(window.location.pathname)
+  const changed = () => {
+    const next = pathOf(window.location.pathname)
+    if (next !== current) logger.addBreadcrumb('navigation', `${current} → ${next}`)
+    current = next
+  }
+  const history = window.history
+  const { pushState, replaceState } = history
+  const patchedPush: typeof pushState = function (this: History, ...args) {
+    const result = pushState.apply(this, args)
+    changed()
+    return result
+  }
+  const patchedReplace: typeof replaceState = function (this: History, ...args) {
+    const result = replaceState.apply(this, args)
+    changed()
+    return result
+  }
+  history.pushState = patchedPush
+  history.replaceState = patchedReplace
+  window.addEventListener('popstate', changed)
+  return () => {
+    // Only if nothing has wrapped them since
+    if (history.pushState === patchedPush) history.pushState = pushState
+    if (history.replaceState === patchedReplace) history.replaceState = replaceState
+    window.removeEventListener('popstate', changed)
+  }
+}
+
+const CLICKABLE = 'button, a, [role="button"], [role="tab"], [role="menuitem"], input[type="submit"], input[type="button"]'
+
+function recordClicks(logger: Logger): () => void {
+  const onClick = (event: Event) => {
+    const target = event.target as Element | null
+    const element = target && typeof target.closest === 'function' ? target.closest(CLICKABLE) : null
+    if (!element) return
+    // A label, never a value typed into the page
+    const label =
+      element.getAttribute('aria-label') ||
+      element.getAttribute('data-testid') ||
+      (element.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60) ||
+      element.getAttribute('id') ||
+      ''
+    logger.addBreadcrumb('click', `${element.tagName.toLowerCase()}${label ? ` "${label}"` : ''}`)
+  }
+  document.addEventListener('click', onClick, true)
+  return () => document.removeEventListener('click', onClick, true)
+}
+
+function recordFetch(logger: Logger, endpoint: string): () => void {
+  const original = window.fetch
+  if (typeof original !== 'function') return () => {}
+  const wrapped: typeof fetch = function (this: unknown, input, init) {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url
+    const method = ((init && init.method) || (typeof input === 'object' && 'method' in input ? input.method : '') || 'GET').toUpperCase()
+    let host = ''
+    try {
+      host = new URL(url, window.location.href).host
+    } catch {}
+    // Not the logger's own requests
+    if (pathOf(url) === endpoint || pathOf(url).endsWith(endpoint)) return original.call(this, input, init)
+    const started = Date.now()
+    const crumb = (status: number | string) =>
+      logger.addBreadcrumb('fetch', `${method} ${host}${normalizeApiPath(url)} ${status}`, { durationMs: Date.now() - started })
+    return original.call(this, input, init).then(
+      (response) => {
+        crumb(response.status)
+        return response
+      },
+      (error) => {
+        crumb('failed')
+        throw error
+      }
+    )
+  }
+  window.fetch = wrapped
+  return () => {
+    if (window.fetch === wrapped) window.fetch = original
+  }
+}
+
 /**
  * A logger for the browser. Entries go in batches to the app's /api/log
  * route, which writes them to Cloud Logging. On the server, e.g. while a
@@ -104,6 +213,8 @@ export function createLogger(options: LoggerOptions): Logger {
   const maxBatch = options.maxBatch ?? 20
   const maxQueue = options.maxQueue ?? 100
   const dedupeWindow = options.dedupeWindow ?? 60000
+  const maxBreadcrumbs = options.maxBreadcrumbs ?? 20
+  const maxRetries = options.maxRetries ?? 3
 
   let context: LogContext = { ...options.context, app: options.app, release: options.release }
   let queue: WireEntry[] = []
@@ -113,8 +224,21 @@ export function createLogger(options: LoggerOptions): Logger {
   // key → when it was last sent and how many repeats were dropped since,
   // least recently sent first
   const recent = new Map<string, { sentAt: number; dropped: number }>()
+  let breadcrumbs: Breadcrumb[] = []
+  // Batches waiting to be tried again, sent at once if the page closes first
+  const retries = new Map<ReturnType<typeof setTimeout>, WireEntry[]>()
 
-  const send = (entries: WireEntry[], closing: boolean) => {
+  const retryLater = (entries: WireEntry[], attempt: number) => {
+    if (attempt >= maxRetries) return
+    const delay = 1000 * 2 ** attempt * (0.8 + Math.random() * 0.4)
+    const retryTimer = setTimeout(() => {
+      retries.delete(retryTimer)
+      send(entries, false, attempt + 1)
+    }, delay)
+    retries.set(retryTimer, entries)
+  }
+
+  function send(entries: WireEntry[], closing: boolean, attempt = 0): void {
     const body = JSON.stringify({ entries })
     try {
       if (closing && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
@@ -127,7 +251,14 @@ export function createLogger(options: LoggerOptions): Logger {
         body,
         keepalive: true,
         credentials: 'same-origin'
-      }).catch(() => {})
+      }).then(
+        // Not 4xx: the route rejected the batch or rate-limited it, and may
+        // have written part of it already
+        (response) => {
+          if (response && response.status >= 500) retryLater(entries, attempt)
+        },
+        () => retryLater(entries, attempt)
+      )
     } catch {}
   }
 
@@ -135,8 +266,15 @@ export function createLogger(options: LoggerOptions): Logger {
     if (timer !== undefined) clearTimeout(timer)
     timer = undefined
     timerDue = Infinity
-    const entries = queue
+    let entries = queue
     queue = []
+    if (closing && retries.size > 0) {
+      retries.forEach((retried, retryTimer) => {
+        clearTimeout(retryTimer)
+        entries = [...retried, ...entries]
+      })
+      retries.clear()
+    }
     toBatches(entries, maxBatch).forEach((batch) => send(batch, closing))
   }
 
@@ -192,8 +330,10 @@ export function createLogger(options: LoggerOptions): Logger {
       message = String((messageOrError && (messageOrError as Error).message) || messageOrError)
     }
     let rest: Record<string, unknown> | undefined
+    let traceId: unknown
     if (data) {
-      const { error: _omit, ...others } = data
+      const { error: _omit, traceId: trace, ...others } = data
+      traceId = trace
       rest = Object.keys(others).length ? others : undefined
     }
 
@@ -205,6 +345,8 @@ export function createLogger(options: LoggerOptions): Logger {
       context: { ...context, url: window.location ? window.location.href.split(/[?#]/)[0] : undefined }
     }
     if (rest) entry.data = limitData(rest)
+    if (isTraceId(traceId)) entry.trace = traceId
+    if (level === 'error' && breadcrumbs.length > 0) entry.breadcrumbs = breadcrumbs.slice()
     if (entryError !== undefined) {
       const error = serializeError(entryError)
       error.message = truncate(error.message, MAX_MESSAGE)
@@ -239,6 +381,26 @@ export function createLogger(options: LoggerOptions): Logger {
       context = { ...context, ...next, app: context.app, release: context.release }
     },
     flush: () => flushQueue(false),
+    addBreadcrumb(category, message, data) {
+      const crumb: Breadcrumb = { time: new Date().toISOString(), category, message: truncate(message, MAX_BREADCRUMB_MESSAGE) }
+      if (data) {
+        let json: string | undefined
+        try {
+          json = JSON.stringify(data)
+        } catch {}
+        if (json !== undefined && byteLength(json) <= MAX_BREADCRUMB_DATA_BYTES) crumb.data = data
+      }
+      breadcrumbs.push(crumb)
+      if (breadcrumbs.length > maxBreadcrumbs) breadcrumbs = breadcrumbs.slice(breadcrumbs.length - maxBreadcrumbs)
+    },
+    installBreadcrumbs(crumbOptions = {}) {
+      if (!isBrowser()) return () => {}
+      const removers: Array<() => void> = []
+      if (crumbOptions.navigation !== false) removers.push(recordNavigation(logger))
+      if (crumbOptions.clicks !== false) removers.push(recordClicks(logger))
+      if (crumbOptions.fetch !== false) removers.push(recordFetch(logger, endpoint))
+      return () => removers.forEach((remove) => remove())
+    },
     installGlobalHandlers(handlerOptions = {}) {
       if (!isBrowser()) return () => {}
       const ignore = [...DEFAULT_IGNORE, ...(handlerOptions.ignore || [])]

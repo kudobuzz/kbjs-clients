@@ -1,4 +1,4 @@
-import { createLogger } from '../src'
+import { createLogger, createWebVitalsReporter, logUnmappedApiError, withTrace } from '../src'
 
 type Listener = (event: any) => void
 
@@ -12,12 +12,25 @@ function setupBrowser() {
   const remove = (store: Record<string, Listener[]>) => (type: string, listener: Listener) => {
     store[type] = (store[type] || []).filter((l) => l !== listener)
   }
-  const fetchMock = jest.fn((..._args: any[]) => Promise.resolve({ ok: true }))
+  const fetchMock = jest.fn((..._args: any[]): Promise<any> => Promise.resolve({ ok: true, status: 204 }))
   const beacon = jest.fn((..._args: any[]) => true)
   const doc = { visibilityState: 'visible', addEventListener: add(documentListeners), removeEventListener: remove(documentListeners) }
+  const location = { href: 'https://dashboard.kudobuzz.com/external-auth?t=access-token&bid=b1#x', pathname: '/external-auth' }
+  const history = {
+    pushState(_state: unknown, _title: string, url: string) {
+      location.pathname = url.split('?')[0]
+    },
+    replaceState(_state: unknown, _title: string, url: string) {
+      location.pathname = url.split('?')[0]
+    }
+  }
+  // The page's own fetch, separate from the one the logger sends with
+  const pageFetch = jest.fn((..._args: any[]): Promise<any> => Promise.resolve({ status: 200 }))
   Object.assign(globalThis, {
     window: {
-      location: { href: 'https://dashboard.kudobuzz.com/external-auth?t=access-token&bid=b1#x' },
+      location,
+      history,
+      fetch: pageFetch,
       addEventListener: add(windowListeners),
       removeEventListener: remove(windowListeners)
     },
@@ -27,8 +40,11 @@ function setupBrowser() {
   Object.defineProperty(globalThis, 'navigator', { value: { sendBeacon: beacon }, configurable: true })
   return {
     fetchMock,
+    pageFetch,
     beacon,
     doc,
+    history,
+    click: (element: any) => (documentListeners.click || []).forEach((l) => l({ target: element })),
     emit: (type: string, event: any) => (windowListeners[type] || []).forEach((l) => l(event)),
     emitDocument: (type: string) => (documentListeners[type] || []).forEach((l) => l({})),
     sent: () => fetchMock.mock.calls.map((call) => JSON.parse(call[1].body).entries).flat()
@@ -94,6 +110,183 @@ describe('createLogger', () => {
     expect(bodies.length).toBeGreaterThan(1)
     bodies.forEach((body) => expect(Buffer.byteLength(body)).toBeLessThanOrEqual(64 * 1024))
     expect(browser.sent()).toHaveLength(8)
+  })
+
+  describe('retries', () => {
+    const flushAndSettle = async (logger: ReturnType<typeof createLogger>) => {
+      logger.flush()
+      await Promise.resolve()
+      await Promise.resolve()
+    }
+
+    it('tries a batch again with backoff after a network error or 5xx, up to maxRetries', async () => {
+      browser.fetchMock
+        .mockImplementationOnce(() => Promise.reject(new TypeError('offline')))
+        .mockImplementationOnce(() => Promise.resolve({ status: 503 }))
+        .mockImplementationOnce(() => Promise.resolve({ status: 204 }))
+      const logger = createLogger({ app: 'mini' })
+      logger.info('kept')
+      await flushAndSettle(logger)
+      expect(browser.fetchMock).toHaveBeenCalledTimes(1)
+      jest.advanceTimersByTime(1200)
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(browser.fetchMock).toHaveBeenCalledTimes(2)
+      jest.advanceTimersByTime(2400)
+      await Promise.resolve()
+      expect(browser.fetchMock).toHaveBeenCalledTimes(3)
+      jest.advanceTimersByTime(60000)
+      expect(browser.fetchMock).toHaveBeenCalledTimes(3)
+      expect(browser.sent().every((e: any) => e.message === 'kept')).toBe(true)
+    })
+
+    it('gives up after maxRetries', async () => {
+      browser.fetchMock.mockImplementation(() => Promise.reject(new TypeError('offline')))
+      const logger = createLogger({ app: 'mini', maxRetries: 2 })
+      logger.info('x')
+      await flushAndSettle(logger)
+      for (let i = 0; i < 5; i++) {
+        jest.advanceTimersByTime(10000)
+        await Promise.resolve()
+        await Promise.resolve()
+      }
+      expect(browser.fetchMock).toHaveBeenCalledTimes(3)
+    })
+
+    it('does not retry a 4xx, which the route may have partly written', async () => {
+      browser.fetchMock.mockImplementation(() => Promise.resolve({ status: 429 }))
+      const logger = createLogger({ app: 'mini' })
+      logger.info('x')
+      await flushAndSettle(logger)
+      jest.advanceTimersByTime(60000)
+      expect(browser.fetchMock).toHaveBeenCalledTimes(1)
+    })
+
+    it('sends waiting retries with sendBeacon when the page closes', async () => {
+      browser.fetchMock.mockImplementationOnce(() => Promise.reject(new TypeError('offline')))
+      const logger = createLogger({ app: 'mini' })
+      logger.info('retried')
+      await flushAndSettle(logger)
+      logger.info('new')
+      browser.emit('pagehide', {})
+      expect(browser.beacon).toHaveBeenCalledTimes(1)
+      const body = JSON.parse(await (browser.beacon.mock.calls[0][1] as Blob).text())
+      expect(body.entries.map((e: any) => e.message)).toEqual(['retried', 'new'])
+      jest.advanceTimersByTime(60000)
+      expect(browser.fetchMock).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  describe('traces', () => {
+    it('sends the trace of the headers withTrace made', () => {
+      const logger = createLogger({ app: 'mini' })
+      const headers = withTrace({ Accept: 'application/json' })
+      expect(headers.traceparent).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/)
+      const traceId = headers.traceparent.split('-')[1]
+      expect(headers['x-cloud-trace-context']).toMatch(new RegExp(`^${traceId}/\\d+;o=1$`))
+      expect(headers['kbx-request-id']).toMatch(/^[0-9a-f-]{36}$/)
+      logUnmappedApiError(logger, { method: 'GET', url: '/reviews', status: 500, headers })
+      logger.flush()
+      const [entry] = browser.sent()
+      expect(entry.trace).toBe(traceId)
+      expect(entry.data.api.requestId).toBe(headers['kbx-request-id'])
+      expect(entry.data).not.toHaveProperty('traceId')
+    })
+
+    it('keeps a trace already in the headers', () => {
+      const traceparent = '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01'
+      expect(withTrace({ traceparent }).traceparent).toBe(traceparent)
+    })
+
+    it('ignores a trace ID that is not 32 hex characters', () => {
+      const logger = createLogger({ app: 'mini' })
+      logger.info('x', { traceId: 'nope' })
+      logger.flush()
+      expect(browser.sent()[0]).not.toHaveProperty('trace')
+    })
+  })
+
+  describe('breadcrumbs', () => {
+    const button = (label: string, attributes: Record<string, string> = {}) => {
+      const element: any = {
+        tagName: 'BUTTON',
+        textContent: label,
+        getAttribute: (name: string) => attributes[name] ?? null
+      }
+      element.closest = () => element
+      return element
+    }
+
+    it('sends the last ones with errors only', () => {
+      const logger = createLogger({ app: 'mini', maxBreadcrumbs: 2 })
+      logger.addBreadcrumb('custom', 'one')
+      logger.addBreadcrumb('custom', 'two')
+      logger.addBreadcrumb('custom', 'three', { step: 3 })
+      logger.info('no crumbs')
+      logger.error('with crumbs')
+      logger.flush()
+      const [info, error] = browser.sent()
+      expect(info).not.toHaveProperty('breadcrumbs')
+      expect(error.breadcrumbs.map((c: any) => c.message)).toEqual(['two', 'three'])
+      expect(error.breadcrumbs[1]).toMatchObject({ category: 'custom', data: { step: 3 } })
+    })
+
+    it('records page changes, clicks by label and fetch calls, and stops when removed', async () => {
+      const logger = createLogger({ app: 'mini' })
+      const remove = logger.installBreadcrumbs()
+      const win = (globalThis as any).window
+      win.history.pushState({}, '', '/reviews?token=secret')
+      browser.click(button('  Save   changes '))
+      browser.click(button('', { 'aria-label': 'Close dialog' }))
+      browser.pageFetch.mockImplementationOnce(() => Promise.resolve({ status: 500 }))
+      await win.fetch('https://api.kudobuzz.com/businesses/5f1a2b3c4d5e6f7a8b9c0d1e/profiles?access_token=x', { method: 'post' })
+      await win.fetch('/api/log', { method: 'POST' })
+      logger.error('boom')
+      logger.flush()
+      expect(browser.sent()[0].breadcrumbs.map((c: any) => `${c.category}: ${c.message}`)).toEqual([
+        'navigation: /external-auth → /reviews',
+        'click: button "Save changes"',
+        'click: button "Close dialog"',
+        'fetch: POST api.kudobuzz.com/businesses/:id/profiles 500'
+      ])
+      expect(JSON.stringify(browser.sent())).not.toMatch(/secret|access_token/)
+
+      remove()
+      win.history.pushState({}, '', '/settings')
+      expect(win.fetch).toBe(browser.pageFetch)
+    })
+
+    it('records failed fetch calls and rethrows', async () => {
+      const logger = createLogger({ app: 'mini' })
+      logger.installBreadcrumbs({ navigation: false, clicks: false })
+      browser.pageFetch.mockImplementationOnce(() => Promise.reject(new TypeError('offline')))
+      await expect((globalThis as any).window.fetch('/reviews')).rejects.toThrow('offline')
+      logger.error('boom')
+      logger.flush()
+      expect(browser.sent()[0].breadcrumbs[0].message).toMatch(/^GET .*\/reviews failed$/)
+    })
+  })
+
+  describe('createWebVitalsReporter', () => {
+    it('logs each metric as info with a stable message', () => {
+      const logger = createLogger({ app: 'mini' })
+      const report = createWebVitalsReporter(logger)
+      report({ name: 'LCP', value: 2512.7, rating: 'needs-improvement', id: 'v1', navigationType: 'navigate' })
+      report({ name: 'CLS', value: 0.123456, rating: 'good', id: 'v2' })
+      logger.flush()
+      expect(browser.sent()).toEqual([
+        expect.objectContaining({ level: 'info', message: 'Web vital: LCP', data: { webVital: { name: 'LCP', value: 2513, rating: 'needs-improvement', navigationType: 'navigate', id: 'v1' } } }),
+        expect.objectContaining({ message: 'Web vital: CLS', data: { webVital: expect.objectContaining({ value: 0.123 }) } })
+      ])
+    })
+
+    it('reports nothing for a page view left out of the sample', () => {
+      const logger = createLogger({ app: 'mini' })
+      const report = createWebVitalsReporter(logger, { sampleRate: 0 })
+      report({ name: 'LCP', value: 1 })
+      logger.flush()
+      expect(browser.fetchMock).not.toHaveBeenCalled()
+    })
   })
 
   it('drops entries below the level', () => {
