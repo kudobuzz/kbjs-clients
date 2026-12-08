@@ -11,6 +11,11 @@ stdout as JSON, and GKE ships stdout to Cloud Logging.
 Levels are `debug`, `info`, `warn` and `error`. Below `NEXT_PUBLIC_LOG_LEVEL`
 (default `info`) entries are dropped, in the browser and on the server.
 
+## Trying it
+
+`example/` is a Next.js app with a button for each feature, which prints the
+log lines in the terminal. See its README.
+
 ## Setup
 
 ```sh

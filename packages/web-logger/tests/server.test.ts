@@ -19,10 +19,13 @@ const post = (body: unknown, headers: Record<string, string> = {}) =>
     body: typeof body === 'string' ? body : JSON.stringify(body)
   })
 
+// Recent, since the route replaces a time more than a day off
+const ENTRY_TIME = new Date(Date.now() - 60000).toISOString()
+
 const entry = (overrides: Record<string, unknown> = {}) => ({
   level: 'info',
   message: 'hello',
-  time: '2026-12-07T10:00:00.000Z',
+  time: ENTRY_TIME,
   context: { app: 'spoofed', release: 'r-browser', businessId: 'b1', storeDomain: 'shop.myshopify.com', url: 'https://app.kudobuzz.com/reviews' },
   ...overrides
 })
@@ -43,7 +46,7 @@ describe('createLogRoute', () => {
       severity: 'INFO',
       level: 'info',
       message: 'hello',
-      time: '2026-12-07T10:00:00.000Z',
+      time: ENTRY_TIME,
       app: 'dashboard-mini',
       release: 'r-browser',
       source: 'browser',

@@ -1,0 +1,22 @@
+{
+  "name": "web-logger-example",
+  "private": true,
+  "description": "A Next.js app for testing @kudobuzz/web-logger by hand",
+  "scripts": {
+    "logger": "npm --prefix .. install && npm --prefix .. run tsc",
+    "build": "npm run logger && next build && node scripts/move-source-maps.js",
+    "start": "next start -p ${PORT:-3100} | node scripts/pretty-logs.js",
+    "start:raw": "next start -p ${PORT:-3100}"
+  },
+  "dependencies": {
+    "@kudobuzz/web-logger": "file:..",
+    "next": "15.5.7",
+    "react": "19.1.1",
+    "react-dom": "19.1.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "@types/react": "^19",
+    "typescript": "5.9.3"
+  }
+}
