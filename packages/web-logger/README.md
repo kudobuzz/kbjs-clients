@@ -28,7 +28,9 @@ export const POST = createLogRoute({
   app: 'dashboard-mini',
   release: process.env.COMMIT_SHA,
   // Where the browser source maps are kept; see "Source maps" below
-  sourceMapDir: path.join(process.cwd(), 'sourcemaps')
+  sourceMapDir: path.join(process.cwd(), 'sourcemaps'),
+  // Behind Cloudflare and Google's load balancer; see "Behind Cloudflare" below
+  trustedProxies: 2
 })
 ```
 
@@ -41,6 +43,23 @@ The route:
 - replaces secrets with `[REDACTED]`, at any depth: the values of keys such as `token`, `authorization`, `access_token`, `password`, `secret`, `refresh_token`, `id_token` and `hmac` in any case or spelling (`accessToken`, `Access-Token`), and of any key ending in `token`, `secret`, `password` or `apiKey`
 - writes every `error` entry in Error Reporting's format, with or without an error attached: severity `ERROR`, `stack_trace`, and a `serviceContext` with the app as service and the release as version
 - rewrites browser stack traces with the source maps in `sourceMapDir`, reading at most 30 maps a minute, keeping at most 20 in memory and looking up at most 30 frames a stack
+
+#### Behind Cloudflare
+
+The Kudobuzz dashboards are served through Cloudflare, then Google's load
+balancer, so each adds to X-Forwarded-For:
+
+```
+<anything the browser sent>, <visitor>, <Cloudflare edge>, <Google load balancer>
+```
+
+With the default `trustedProxies: 1`, the route would take the Cloudflare
+edge's address for the client's, and every visitor using the same Cloudflare
+location would share one allowance. Set `trustedProxies: 2`.
+
+This only holds while the load balancer takes traffic from Cloudflare alone.
+If it accepts requests sent to it directly, the sender of such a request
+chooses the address the route takes.
 
 ### 2. Server errors
 
