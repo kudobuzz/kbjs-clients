@@ -1,10 +1,13 @@
 {
   "name": "@kudobuzz/js-packages",
+  "engines": {
+    "node": ">=24.23.0"
+  },
   "private": true,
   "devDependencies": {
     "@faker-js/faker": "6.3.1",
     "@types/jest": "27.5.1",
-    "@types/node": "17.0.34",
+    "@types/node": "24.19.5",
     "jest": "28.1.0",
     "lerna": "4.0.0",
     "nock": "13.2.4",
